@@ -100,14 +100,7 @@ def compute_grouped_correlation(
     *,
     min_samples: int = 3,
 ) -> dict[str, float]:
-    """Compute PCC/SCC within each group, then average across groups.
-
-    Returns mean and median of the per-group correlations, plus how many
-    groups contributed. Use this for drug-stratified evaluation: grouping on
-    ``cell_line_name`` gives the rank-correlation across unseen drugs *within*
-    each cell line, which the flat correlation across all (drug, cell) pairs
-    conflates with cell-baseline alignment.
-    """
+    """Return mean/median PCC and SCC computed within each group, plus group counts."""
     y_true_array = _convert_1d_numpy(y_true)
     y_pred_array = _convert_1d_numpy(y_pred)
     if isinstance(groups, (pd.DataFrame, pd.Series)):
