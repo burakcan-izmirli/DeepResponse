@@ -23,6 +23,13 @@ FUSION_TYPES: Set[str] = {
     "film_bilinear",
     "xattn_dcn_residual",
 }
+DRUG_REPRESENTATION_MODES: Set[str] = {
+    "selformer",
+    "dual_view_graph",
+    "graph_only",
+}
+GRAPH_ENCODER_TYPES: Set[str] = {"gine"}
+VIEW_FUSION_TYPES: Set[str] = {"concat"}
 BOUNDED_OUTPUT_CHOICES: Set[str] = {
     "none",
     "tanh",
@@ -68,3 +75,5 @@ CACHE_EMBEDDING_BATCH_MAX: int = 256
 DIR_LOGS: str = "logs"
 DIR_CHECKPOINTS: str = "checkpoints"
 DIR_PRETRAINED_SELFORMER: Path = PROJECT_ROOT / "pretrained" / "selformer"
+
+PATHWAY_TARGET_FEATURES_FILENAME: str = "drug_pathway_target_features.npz"
