@@ -20,7 +20,8 @@ DeepResponse implements a hybrid architecture consisting of:
 - **FiLM-Bilinear Interaction** — couples drug and cell embeddings via bidirectional feature-wise linear modulation and a low-rank bilinear interaction
 - **Additive Response Decomposition** — predicts the response as global mean + drug effect + cell-line effect + drug-cell interaction
 
-<img width="1500" alt="Architecture of DeepResponse" src="docs/architecture.png">
+<img width="3959" height="1856" alt="deep_response_architecture" src="https://github.com/user-attachments/assets/e1fbd87b-8718-45c7-a2aa-8c25cd9c07ac" />
+
 
 ## Results
 
