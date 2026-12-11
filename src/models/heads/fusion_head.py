@@ -118,11 +118,11 @@ class FusionHead(nn.Module):
             input_dim = drug_dim + cell_dim
             self.predictor = nn.Sequential(
                 nn.Linear(input_dim, hidden_dim),
-                nn.BatchNorm1d(hidden_dim),
+                nn.LayerNorm(hidden_dim),
                 nn.ReLU(),
                 nn.Dropout(dropout),
                 nn.Linear(hidden_dim, hidden_mid),
-                nn.BatchNorm1d(hidden_mid),
+                nn.LayerNorm(hidden_mid),
                 nn.ReLU(),
                 nn.Dropout(dropout * 0.8),
                 nn.Linear(hidden_mid, 1),

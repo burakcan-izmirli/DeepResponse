@@ -1,25 +1,121 @@
 """Factory functions for creating model components."""
 
-import logging
+from __future__ import annotations
 
-from config.constants import DIR_PRETRAINED_SELFORMER, ENCODER_POOLING_CHOICES
-from src.models.encoders import CellLineEncoder, DrugEncoder
+import logging
+from pathlib import Path
+
+import numpy as np
+
+from config.constants import (
+    DIR_PRETRAINED_SELFORMER,
+    DRUG_REPRESENTATION_MODES,
+    ENCODER_POOLING_CHOICES,
+    GRAPH_ENCODER_TYPES,
+    PATHWAY_TARGET_FEATURES_FILENAME,
+    PROJECT_ROOT,
+    VIEW_FUSION_TYPES,
+)
+from src.models.encoders import (
+    CellLineEncoder,
+    DrugEncoder,
+    DualViewGraphDrugEncoder,
+    GraphOnlyDrugEncoder,
+)
 from src.models.drug_response_model import DrugResponseModel
+
+
+def resolve_pathway_target_dims(data_source: str) -> tuple[int, int]:
+    """Read pathway/target vocab sizes from the processed npz. (0, 0) if absent."""
+    npz_path = (
+        PROJECT_ROOT
+        / "dataset_creator"
+        / str(data_source)
+        / "processed"
+        / PATHWAY_TARGET_FEATURES_FILENAME
+    )
+    if not Path(npz_path).exists():
+        logging.warning(
+            "Pathway/target features file not found at %s; "
+            "pathway input and target aux loss will be disabled.",
+            npz_path,
+        )
+        return 0, 0
+    with np.load(npz_path, allow_pickle=True) as npz:
+        pathway_dim = (
+            int(len(npz["__pathway_vocab__"]))
+            if "__pathway_vocab__" in npz.files
+            else 0
+        )
+        target_dim = (
+            int(len(npz["__target_vocab__"]))
+            if "__target_vocab__" in npz.files
+            else 0
+        )
+    return pathway_dim, target_dim
 
 
 def create_drug_encoder(
     trainable_layers: int = 0,
     pooling: str = "mean",
-) -> DrugEncoder:
+    drug_representation_mode: str = "selformer",
+    graph_encoder_type: str = "gine",
+    graph_hidden_dim: int = 256,
+    graph_num_layers: int = 5,
+    graph_dropout: float = 0.15,
+    view_fusion: str = "concat",
+    view_dropout: float = 0.10,
+) -> DrugEncoder | DualViewGraphDrugEncoder | GraphOnlyDrugEncoder:
     """Create drug encoder."""
     if pooling not in ENCODER_POOLING_CHOICES:
         raise ValueError(f"Unknown pooling: {pooling}. Allowed: {sorted(ENCODER_POOLING_CHOICES)}")
+    mode = str(drug_representation_mode or "selformer").lower()
+    if mode not in DRUG_REPRESENTATION_MODES:
+        raise ValueError(
+            f"Unknown drug_representation_mode: {drug_representation_mode}. "
+            f"Allowed: {sorted(DRUG_REPRESENTATION_MODES)}"
+        )
+    if graph_encoder_type not in GRAPH_ENCODER_TYPES:
+        raise ValueError(
+            f"Unknown graph_encoder_type: {graph_encoder_type}. "
+            f"Allowed: {sorted(GRAPH_ENCODER_TYPES)}"
+        )
+    if view_fusion not in VIEW_FUSION_TYPES:
+        raise ValueError(
+            f"Unknown view_fusion: {view_fusion}. "
+            f"Allowed: {sorted(VIEW_FUSION_TYPES)}"
+        )
 
-    logging.info("Creating drug encoder: trainable_layers=%s, pooling=%s", trainable_layers, pooling)
-    return DrugEncoder(
+    logging.info(
+        "Creating drug encoder: mode=%s, trainable_layers=%s, pooling=%s",
+        mode,
+        trainable_layers,
+        pooling,
+    )
+    if mode == "graph_only":
+        return GraphOnlyDrugEncoder(
+            graph_encoder_type=graph_encoder_type,
+            graph_hidden_dim=graph_hidden_dim,
+            graph_num_layers=graph_num_layers,
+            graph_dropout=graph_dropout,
+        )
+
+    selformer = DrugEncoder(
         model_path=str(DIR_PRETRAINED_SELFORMER),
         pooling=pooling,
         trainable_layers=trainable_layers,
+    )
+    if mode == "selformer":
+        return selformer
+
+    return DualViewGraphDrugEncoder(
+        selformer_encoder=selformer,
+        graph_encoder_type=graph_encoder_type,
+        graph_hidden_dim=graph_hidden_dim,
+        graph_num_layers=graph_num_layers,
+        graph_dropout=graph_dropout,
+        view_fusion=view_fusion,
+        view_dropout=view_dropout,
     )
 
 
@@ -51,6 +147,13 @@ def create_model(
     dropout: float = 0.25,
     force_cell_blind: bool = False,
     fusion_type: str = "concat",
+    drug_representation_mode: str = "selformer",
+    graph_encoder_type: str = "gine",
+    graph_hidden_dim: int = 256,
+    graph_num_layers: int = 5,
+    graph_dropout: float = 0.15,
+    view_fusion: str = "concat",
+    view_dropout: float = 0.10,
     modality_dropout_drug: float = 0.0,
     modality_dropout_cell: float = 0.0,
     modality_dropout_schedule: str = "warmup_decay",
@@ -59,6 +162,12 @@ def create_model(
     output_center: float = 0.0,
     output_scale: float = 10.0,
     output_tau: float = 1.0,
+    response_decomposition: str = "none",
+    use_pathway_input: bool = False,
+    pathway_input_dim: int = 0,
+    pathway_projection_dim: int = 32,
+    use_target_aux_loss: bool = False,
+    target_aux_dim: int = 0,
 ) -> DrugResponseModel:
     """Create drug response model."""
     logging.info(
@@ -70,6 +179,13 @@ def create_model(
     drug_encoder = create_drug_encoder(
         trainable_layers=trainable_layers,
         pooling=pooling,
+        drug_representation_mode=drug_representation_mode,
+        graph_encoder_type=graph_encoder_type,
+        graph_hidden_dim=graph_hidden_dim,
+        graph_num_layers=graph_num_layers,
+        graph_dropout=graph_dropout,
+        view_fusion=view_fusion,
+        view_dropout=view_dropout,
     )
     cell_encoder = create_cell_encoder(
         cell_input_shape=cell_input_shape,
@@ -94,6 +210,12 @@ def create_model(
         output_center=output_center,
         output_scale=output_scale,
         output_tau=output_tau,
+        response_decomposition=response_decomposition,
+        use_pathway_input=use_pathway_input,
+        pathway_input_dim=pathway_input_dim,
+        pathway_projection_dim=pathway_projection_dim,
+        use_target_aux_loss=use_target_aux_loss,
+        target_aux_dim=target_aux_dim,
     ).to(device)
 
     total_params = sum(p.numel() for p in model.parameters())
