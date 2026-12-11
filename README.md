@@ -1,114 +1,157 @@
 # DeepResponse: Large Scale Prediction of Cancer Cell Line Drug Response with Deep Learning Based Pharmacogenomic Modelling
 
-
-[![Codacy Badge](https://app.codacy.com/project/badge/Grade/2c363a3a149c48fa9b6f75af1307e1b2)](https://www.codacy.com/gh/burakcan-izmirli/DeepResponse/dashboard?utm_source=github.com&amp;utm_medium=referral&amp;utm_content=burakcan-izmirli/DeepResponse&amp;utm_campaign=Badge_Grade)   ![Platform](https://img.shields.io/static/v1?label=platform&message=macos%20%7C%20linux&color=informational)
+[![Codacy Badge](https://app.codacy.com/project/badge/Grade/2c363a3a149c48fa9b6f75af1307e1b2)](https://www.codacy.com/gh/burakcan-izmirli/DeepResponse/dashboard?utm_source=github.com&amp;utm_medium=referral&amp;utm_content=burakcan-izmirli/DeepResponse&amp;utm_campaign=Badge_Grade)   ![Platform](https://img.shields.io/static/v1?label=platform&message=linux&color=informational)
 ![License](https://img.shields.io/static/v1?label=license&message=CC-BY-NC-ND-4.0&color=green)
 
 ## Abstract
 
-  Assessing the best treatment option for each patient is the main goal of precision medicine. Patients with the same diagnosis may display varying sensitivity to the applied treatment due to genetic heterogeneity, especially in cancers. 
-  
-  Here, we propose DeepResponse, a machine learning-based system that predicts drug responses (sensitivity) of cancer cells. DeepResponse employs multi-omics profiles of different cancer cell-lines obtained from large-scale screening projects, together with drugs’ molecular features at the input level, and processes them via a hybrid convolutional (cell encoder) and transformer-based (drug encoder) neural network to learn the relationship between tumour multi-omics features and sensitivity to the administered drug.
-  
-  Both the performance results and in vitro validation experiments indicated DeepResponse successfully predicts drug sensitivity of cancer cells, and especially the multi-omics aspect benefited the learning process and yielded better performance compared to the state-of-the-art. DeepResponse can be used for early-stage discovery of new drug candidates and for repurposing the existing ones against resistant tumours.
+Responses to anticancer drugs vary widely across cancer cell lines, making it difficult to identify promising compounds without extensive experimental testing. Computational models can help prioritize candidates for drug repurposing, but predicting responses to drugs not seen during training remains challenging.
 
+Here, we present DeepResponse, a multimodal deep-learning model that combines molecular sequence and graph representations of drugs with pharmacogenomic profiles of cancer cell lines. Across three held-out drug partitions and two model initializations, DeepResponse achieved the lowest mean prediction error and highest mean within-cell drug-ranking correlation among four evaluated deep-learning methods.
+
+We applied DeepResponse to screen 11,470 DrugBank compounds for hepatocellular carcinoma and selected two candidates for experimental testing. Eprinomectin inhibited growth in all six tested hepatocellular carcinoma cell lines (IC<sub>50</sub>, 3.6–11.6 µM), whereas loperamide oxide showed no detectable activity. These findings demonstrate the potential of DeepResponse to prioritize compounds for experimental drug-repurposing studies.
 
 ## Architecture
 
-This repository implements a hybrid architecture consisting of a **SELFormer-based drug encoder**, an **enhanced CNN cell-line encoder**, and an **MLP prediction head**:
+DeepResponse implements a hybrid architecture consisting of:
 
-<img width="1500" alt="Architecture of DeepResponse" src="https://github.com/burakcan-izmirli/DeepResponse/assets/65293991/97a7fd5c-28ae-43b8-977d-9503f2627abd">
+- **Dual-view Drug Encoder** — a frozen SELFormer (RoBERTa) encoder for SELFIES and a five-layer GINE network for the molecular graph, concatenated into one drug embedding
+- **Multi-scale CNN Cell Encoder** — processes 4-channel multi-omics profiles (gene expression, CRISPR, CNV, methylation) across 978 landmark genes with channel attention and attention pooling
+- **FiLM-Bilinear Interaction** — couples drug and cell embeddings via bidirectional feature-wise linear modulation and a low-rank bilinear interaction
+- **Additive Response Decomposition** — predicts the response as global mean + drug effect + cell-line effect + drug-cell interaction
 
-**Figure 1.** Hybrid deep convolutional and graph neural network (HDCGNN) architecture of DeepResponse. Multi-omic features of cell lines are processed via deep convolutional neural networks, whereas graph represented drug molecules are proessed by message passing networks containing transformer encoder layers.
-
-Implementation references: `src/dataset/base_dataset_strategy.py`, `src/model/build/base_model_build_strategy.py`, `src/model/build/architecture/selformer_architecture.py`.
-
+<img width="1500" alt="Architecture of DeepResponse" src="docs/architecture.png">
 
 ## Results
 
-**Table 1.** Evaluation results (in terms of RMSE) of DeepResponse and other methods on the GDSC dataset (10-fold cross-validation). DeepResponse is the **state-of-art** compared to existing models on all split strategies.
+All methods were retrained on DepMap (58,668 drug-cell pairs, 212 drugs, 333 cell lines; five-fold cross-validation). In the matched unseen-drug benchmark (three drug partitions, two initializations each), DeepResponse had the lowest mean RMSE and the highest mean per-cell Spearman correlation; the differences to the strongest comparators were not significant after Holm correction.
 
-<img width="1150" alt="Results of DeepResponse" src="https://github.com/burakcan-izmirli/DeepResponse/assets/65293991/1c8ed994-8771-4c11-a7e6-0979e9ea6c3f">
-
-
+| Method | RMSE ↓ | Per-cell SCC ↑ |
+|---|---|---|
+| **DeepResponse** | **1.133** | **0.208** |
+| DRPreter | 1.147 | 0.183 |
+| Hi-GeoMVP | 1.150 | 0.158 |
+| GraphDRP | 1.194 | 0.128 |
 
 ## Installation
 
-1.  [Miniforge](https://github.com/conda-forge/miniforge) is recommended for compatibility with Apple Silicon devices.
-For the other devices, you can install ```Anaconda``` or ```Miniconda```.
+1. `Anaconda` or `Miniconda` is recommended. DeepResponse is tested on Linux.
 
-*  Please check the prefix field in environment files and change it based on your installation type and directory.
+2. Create the conda environment (package versions are pinned in `requirements.txt`):
 
-2.  Datasets are stored under `dataset/<source>/`:
-    - Raw inputs: `dataset/<source>/raw/`
-    - Processed artifacts used for training: `dataset/<source>/processed/`
-
-    Download link (Google Drive): [Google Drive folder](https://drive.google.com/drive/folders/1xfcCyPMVGzhtBxrfv3VtTyCqsOG9oRQk?usp=sharing)
-
-    You can either download ready-to-use processed datasets or place the raw files under `dataset/<source>/raw/` and generate the processed artifacts locally (see “Dataset Creation”).
-
-3.  Execute the following commands with the appropriate environment file for your operating system. 
-
-4.  You need to create a conda environment, all the related packages will be installed.
-
+```bash
+conda env create -f linux_env.yml
 ```
-conda env create -f [apple_silicon_env.yml/linux_env.yml]
-```
-## Execution
 
-5.  It will create an environment as "deep-response", and you need to activate it.
-```
+3. Activate the environment:
+
+```bash
 conda activate deep-response
 ```
-6.  You can run the model via the terminal:
-```
-python3 -m deep_response [--use_comet --data_source --evaluation_source --data_type --split_type --random_state --batch_size --epoch --learning_rate]
-```
-You can check the arguments and their default values:
-```
-python3 -m deep_response --help
-```
-An example of a running statement with all parameters:
-```
-python3 -m deep_response --use_comet True --data_source 'gdsc' --evaluation_source 'ccle' --data_type 'normal' --split_type 'random' --random_state 28 --batch_size 64 --epoch 50 --learning_rate 0.01
+
+4. Download the datasets from [Google Drive](https://drive.google.com/drive/folders/1xfcCyPMVGzhtBxrfv3VtTyCqsOG9oRQk?usp=sharing) and place them in the repository with the same folder structure, i.e. under `dataset_creator/<source>/processed/`. Alternatively, place the raw files under `dataset_creator/<source>/raw/` and regenerate the processed datasets:
+
+```bash
+python -m dataset_creator.depmap.depmap_dataset_creator
+python -m dataset_creator.ccle.ccle_dataset_creator
+python -m dataset_creator.gdsc.gdsc_dataset_creator
 ```
 
-## Dataset Creation
+5. Download the [SELFormer](https://github.com/HUBioDataLab/SELFormer) pretrained weights and place them under `pretrained/selformer/`.
 
-If you have placed the required raw files under `dataset/<source>/raw/`, you can regenerate the processed artifacts via:
+## Usage
 
-```
-python3 -m dataset.depmap.create_depmap_dataset
-python3 -m dataset.ccle.create_ccle_dataset
-python3 -m dataset.gdsc.create_gdsc_dataset
+```bash
+python deep_response.py [OPTIONS]
 ```
 
-Each script writes outputs under `dataset/<source>/processed/` (including `dataset_records.csv` and `cell_features_lookup.npz`).
+### Key Arguments
 
-## Supported Configurations
+| Argument | Default | Description |
+|---|---|---|
+| `--data_source` | `depmap` | Training data source (`depmap`, `gdsc`, `ccle`) |
+| `--split_type` | `random` | Splitting strategy (see below) |
+| `--evaluation_source` | `None` | Evaluation source (required for `cross_domain`) |
+| `--trainable_encoder_layers` | `12` | SELFormer layers to fine-tune (`-1`=all, `0`=frozen) |
+| `--drug_representation_mode` | `selformer` | Drug encoder (`selformer`, `graph_only`, `dual_view_graph`) |
+| `--response_decomposition` | `none` | Response head (`dual_view_additive` in the paper) |
+| `--fusion_type` | `film_bilinear` | Fusion head type |
+| `--epochs` | `100` | Max training epochs |
+| `--batch_size` | `64` | Training batch size |
+| `--learning_rate` | `5e-5` | Optimizer learning rate |
+| `--patience` | `20` | Early stopping patience |
+| `--n_splits` | `5` | Number of CV folds |
+| `--use_comet` | `True` | Enable Comet ML tracking |
 
-DeepResponse supports the following high-level CLI configuration rules:
+Full list: `python deep_response.py --help`
 
-- `--split_type`: `random`, `cell_stratified`, `drug_stratified`, `drug_cell_stratified`, `cross_domain`
-- `--data_type`: currently `normal`
-- `--data_source`: any dataset source that has processed artifacts available under `dataset/<source>/processed/`
-- `--evaluation_source`:
-  - Required when `--split_type cross_domain`
-  - Must be omitted (`None`) for all other split types
+### Split Strategies
 
-In `cross_domain`, the model is trained on `--data_source` and evaluated on `--evaluation_source`, and both sources must have their processed datasets generated/downloaded.
+| Strategy | Description |
+|---|---|
+| `random` | Random train/val/test split |
+| `cell_stratified` | Cell lines are disjoint across splits |
+| `drug_stratified` | Drug identities are disjoint across splits |
+| `drug_cell_stratified` | Both drugs and cells are stratified |
+| `cross_domain` | Train on `--data_source`, evaluate on `--evaluation_source` |
 
-### Usage with Comet
+### Examples
 
-You can run DeepResponse with [Comet](https://www.comet.com) support.
+```bash
+# Paper configuration, unseen drugs (partitions 42, 43, 44 via --random_state)
+python deep_response.py --data_source depmap --split_type drug_stratified --random_state 42 \
+  --split_order canonical --use_comet false --learning_rate 1e-4 --patience 18 --dropout 0.2 \
+  --trainable_encoder_layers 0 --latent_dim 192 --rank_dim 96 \
+  --drug_representation_mode dual_view_graph --view_fusion concat \
+  --view_balance_loss_weight 0.02 --graph_view_min_weight 0.4 \
+  --response_decomposition dual_view_additive --drug_aux_loss_weight 1.0 \
+  --drug_correlation_loss_weight 0.35 --cell_aux_loss_weight 0.05 \
+  --ranking_weight 0.05 --ranking_group_mode cell --variance_loss_weight 0.2 --variance_loss_min_ratio 1.0
 
-In order to do that, you need to pass ```True``` as Comet variable.
+# DepMap with drug-cell stratified 5-fold CV
+python deep_response.py --data_source depmap --split_type drug_cell_stratified --n_splits 5
+
+# Cross-domain: train on GDSC, evaluate on CCLE
+python deep_response.py --data_source gdsc --evaluation_source ccle --split_type cross_domain
+
+# Frozen encoder
+python deep_response.py --trainable_encoder_layers 0 --learning_rate 1e-3
+
+# Staged unfreezing at epoch 15
+python deep_response.py --trainable_encoder_layers 6 --unfreeze_epoch 15 --unfreeze_layers 12
+```
+
+Checkpoints and per-sample test predictions are written to `checkpoints/<run>/` (`fold<k>.pt`, `results/<k>/sample_predictions.csv`); cross-validation metrics are saved to `logs/<run>_results.json`.
+
+### Advanced Options
+
+| Argument | Default | Description |
+|---|---|---|
+| `--weight_decay` | `1e-4` | AdamW weight decay |
+| `--dropout` | `0.15` | Head dropout rate |
+| `--ranking_weight` | `0.0` | Pairwise ranking loss weight |
+| `--ranking_group_mode` | `auto` | Ranking group (`auto`, `cell`, `drug`, `both`) |
+| `--modality_dropout_drug` | `0.0` | Drug embedding dropout probability |
+| `--modality_dropout_cell` | `0.0` | Cell embedding dropout probability |
+| `--hard_validation` | `True` | Similarity-aware hard validation split |
+| `--ood_weighting` | `True` | Rare-drug + OOD sample weighting |
+| `--residual_target` | `False` | Train on residual `y - mean(y_train)` |
+| `--checkpoint_metric` | `val_loss` | Metric for best model selection |
+| `--unfreeze_epoch` | `-1` | Epoch to unfreeze encoder (`-1`=disabled) |
+| `--unfreeze_layers` | `12` | Layers to unfreeze at `unfreeze_epoch` |
+| `--unfreeze_lr_factor` | `0.1` | LR multiplier after unfreezing |
+
+### Comet ML Integration
+
+To enable experiment tracking, create a `dev.env` file in the project root:
 
 ```
-python3 -m deep_response --use_comet True
+api_key=YOUR_API_KEY
+project_name=YOUR_PROJECT
+workspace=YOUR_WORKSPACE
 ```
 
-You need to specify ```api_key```, ```project_name``` and ```workspace```. Recommended way is to create ```dev.env``` at the same level as ```.yml``` files and store these variables in there. 
+Then run with `--use_comet True`.
 
 ## License
 
