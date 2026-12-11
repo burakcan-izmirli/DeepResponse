@@ -1,18 +1,10 @@
-"""Prediction-collapse diagnostics for saved DeepResponse outputs."""
+"""Prediction-collapse diagnostics for DeepResponse predictions."""
 
 from __future__ import annotations
 
-import logging
-from pathlib import Path
-from typing import Iterable
-
 import numpy as np
-import pandas as pd
 
 from src.evaluation.metrics import compute_metrics
-
-
-DEFAULT_GROUP_COLUMNS = ("fold", "drug_identity", "cell_line_name")
 
 
 def _valid_float_arrays(y_true, y_pred) -> tuple[np.ndarray, np.ndarray]:
@@ -107,123 +99,4 @@ def compute_prediction_diagnostics(
     }
 
 
-def load_prediction_frames(paths: Iterable[str | Path]) -> pd.DataFrame:
-    """Load one or more sample prediction files or result directories."""
-    frames: list[pd.DataFrame] = []
-    for raw_path in paths:
-        path = Path(raw_path)
-        if not path.exists():
-            logging.warning("Prediction path does not exist, skipping: %s", path)
-            continue
-        if path.is_dir():
-            files = sorted(path.glob("**/sample_predictions.csv"))
-        else:
-            files = [path]
-        if not files:
-            logging.warning("No sample_predictions.csv files found under: %s", path)
-            continue
-        for file_path in files:
-            frame = pd.read_csv(file_path)
-            if "fold" not in frame.columns:
-                frame.insert(0, "fold", file_path.parent.name)
-            frame["source_file"] = str(file_path)
-            frames.append(frame)
-
-    if not frames:
-        raise FileNotFoundError("No sample_predictions.csv files found.")
-    out = pd.concat(frames, ignore_index=True)
-    required = {"y_true", "y_pred"}
-    missing = sorted(required - set(out.columns))
-    if missing:
-        raise ValueError(f"Prediction files are missing required columns: {missing}")
-    return out
-
-
-def summarize_by_group(
-    predictions: pd.DataFrame,
-    group_col: str,
-    min_count: int = 3,
-) -> pd.DataFrame:
-    """Compute diagnostics for each group in a prediction frame."""
-    if group_col not in predictions.columns:
-        return pd.DataFrame()
-
-    rows: list[dict[str, float | str | int]] = []
-    for group_value, group_df in predictions.groupby(group_col, dropna=False):
-        if len(group_df) < min_count:
-            continue
-        row = compute_prediction_diagnostics(group_df["y_true"], group_df["y_pred"])
-        row[group_col] = group_value
-        rows.append(row)
-    if not rows:
-        return pd.DataFrame()
-    cols = [group_col] + [col for col in rows[0] if col != group_col]
-    return pd.DataFrame(rows)[cols].sort_values(
-        ["collapse_flag", "rmse"], ascending=[False, False]
-    )
-
-
-def summarize_predictions(
-    predictions: pd.DataFrame,
-    group_columns: Iterable[str] = DEFAULT_GROUP_COLUMNS,
-) -> dict[str, pd.DataFrame | dict[str, float | str | int]]:
-    """Build overall and grouped diagnostic summaries."""
-    report: dict[str, pd.DataFrame | dict[str, float | str | int]] = {
-        "overall": compute_prediction_diagnostics(
-            predictions["y_true"],
-            predictions["y_pred"],
-        )
-    }
-    for group_col in group_columns:
-        group_summary = summarize_by_group(predictions, group_col)
-        if not group_summary.empty:
-            report[f"by_{group_col}"] = group_summary
-    return report
-
-
-def baseline_control_summary(predictions: pd.DataFrame) -> pd.DataFrame:
-    """Summarize baseline_* prediction columns in an artifact, if present."""
-    baseline_cols = [col for col in predictions.columns if col.startswith("baseline_")]
-    rows = []
-    for col in baseline_cols:
-        row = compute_prediction_diagnostics(predictions["y_true"], predictions[col])
-        row["baseline"] = col
-        rows.append(row)
-    if not rows:
-        return pd.DataFrame()
-    cols = ["baseline"] + [col for col in rows[0] if col != "baseline"]
-    return pd.DataFrame(rows)[cols].sort_values("rmse")
-
-
-def write_diagnostic_report(
-    paths: Iterable[str | Path],
-    output_dir: str | Path,
-    group_columns: Iterable[str] = DEFAULT_GROUP_COLUMNS,
-) -> dict[str, pd.DataFrame | dict[str, float | str | int]]:
-    """Load predictions, summarize diagnostics, and write CSV/JSON artifacts."""
-    predictions = load_prediction_frames(paths)
-    report = summarize_predictions(predictions, group_columns=group_columns)
-    out = Path(output_dir)
-    out.mkdir(parents=True, exist_ok=True)
-
-    pd.DataFrame([report["overall"]]).to_csv(out / "overall_diagnostics.csv", index=False)
-    for key, value in report.items():
-        if isinstance(value, pd.DataFrame):
-            value.to_csv(out / f"{key}.csv", index=False)
-
-    baseline_summary = baseline_control_summary(predictions)
-    if not baseline_summary.empty:
-        baseline_summary.to_csv(out / "baseline_controls_summary.csv", index=False)
-
-    return report
-
-
-__all__ = [
-    "baseline_control_summary",
-    "compute_collapse_diagnostics",
-    "compute_prediction_diagnostics",
-    "load_prediction_frames",
-    "summarize_by_group",
-    "summarize_predictions",
-    "write_diagnostic_report",
-]
+__all__ = ["compute_collapse_diagnostics", "compute_prediction_diagnostics"]
