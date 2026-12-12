@@ -330,18 +330,19 @@ class DrugStratifiedDatasetStrategy(BaseDatasetStrategy):
             y_test_actual = y_test.copy()
             fold_metadata = {"fold_idx": fold_idx, "n_splits": n_folds}
 
-            if self.residual_target:
-                y_train, y_val, y_test, residual_metadata = (
-                    self._apply_global_mean_residual_targets(
-                        x_train,
-                        y_train,
-                        x_val,
-                        y_val,
-                        x_test,
-                        y_test,
-                    )
-                )
-                fold_metadata.update(residual_metadata)
+            y_train, y_val, y_test, transform_metadata = self._maybe_apply_target_transform(
+                x_train,
+                y_train,
+                x_val,
+                y_val,
+                x_test,
+                y_test,
+            )
+            fold_metadata.update(transform_metadata)
+            train_auxiliary_targets, auxiliary_metadata = (
+                self._build_additive_auxiliary_targets(x_train, y_train)
+            )
+            fold_metadata.update(auxiliary_metadata)
 
             train_cell_ids, val_cell_ids, test_cell_ids = self._encode_cell_identities(
                 dataset_df,
@@ -398,11 +399,13 @@ class DrugStratifiedDatasetStrategy(BaseDatasetStrategy):
                 y_test_actual=y_test_actual,
                 train_sample_weights=train_sample_weights,
                 train_group_ids=train_cell_ids,
+                train_auxiliary_targets=train_auxiliary_targets,
                 val_group_ids=val_cell_ids,
                 test_group_ids=test_cell_ids,
                 val_cell_features=fold_global_cell_features_lookup,
                 val_drug_smiles=global_drug_smiles_lookup,
             )
+            fold_metadata["test_metadata"] = y_test_filtered_with_metadata.copy()
             y_test_filtered = y_test_filtered_with_metadata[[target_col]].copy()
 
             yield (

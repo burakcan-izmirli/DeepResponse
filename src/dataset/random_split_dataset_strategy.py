@@ -24,6 +24,8 @@ class RandomSplitDatasetStrategy(BaseDatasetStrategy):
         residual_target: bool = False,
         n_splits: int = 1,
         omics_mask: str = "1,1,1,1",
+        use_pathway_target_features: bool = False,
+        split_order: str = "shuffle",
     ) -> None:
         super().__init__(
             data_path=data_path,
@@ -33,6 +35,8 @@ class RandomSplitDatasetStrategy(BaseDatasetStrategy):
             residual_target=residual_target,
             n_splits=n_splits,
             omics_mask=omics_mask,
+            use_pathway_target_features=use_pathway_target_features,
+            split_order=split_order,
         )
 
     def _resolve_kfold_count(self, n_items: int) -> int:
@@ -168,18 +172,19 @@ class RandomSplitDatasetStrategy(BaseDatasetStrategy):
         y_test_actual = y_test.copy()
         fold_metadata = {"fold_idx": int(fold_idx or 1), "n_splits": int(n_folds or 1)}
 
-        if self.residual_target:
-            y_train, y_val, y_test, residual_metadata = (
-                self._apply_global_mean_residual_targets(
-                    x_train,
-                    y_train,
-                    x_val,
-                    y_val,
-                    x_test,
-                    y_test,
-                )
-            )
-            fold_metadata.update(residual_metadata)
+        y_train, y_val, y_test, transform_metadata = self._maybe_apply_target_transform(
+            x_train,
+            y_train,
+            x_val,
+            y_val,
+            x_test,
+            y_test,
+        )
+        fold_metadata.update(transform_metadata)
+        train_auxiliary_targets, auxiliary_metadata = (
+            self._build_additive_auxiliary_targets(x_train, y_train)
+        )
+        fold_metadata.update(auxiliary_metadata)
 
         train_cell_ids, val_cell_ids, test_cell_ids = self._encode_cell_identities(
             dataset_df,
@@ -211,7 +216,7 @@ class RandomSplitDatasetStrategy(BaseDatasetStrategy):
             train_dataset,
             valid_dataset,
             test_dataset,
-            y_test_filtered,
+            y_test_filtered_with_metadata,
         ) = self._create_parallel_data_loaders(
             x_train=x_train,
             y_train=y_train,
@@ -227,9 +232,14 @@ class RandomSplitDatasetStrategy(BaseDatasetStrategy):
             y_test_actual=y_test_actual,
             train_sample_weights=train_sample_weights,
             train_group_ids=train_cell_ids,
+            train_auxiliary_targets=train_auxiliary_targets,
             val_group_ids=val_cell_ids,
             test_group_ids=test_cell_ids,
         )
+
+        target_col = y_test_actual.columns[0]
+        fold_metadata["test_metadata"] = y_test_filtered_with_metadata.copy()
+        y_test_filtered = y_test_filtered_with_metadata[[target_col]].copy()
 
         return (
             loader_shapes,
