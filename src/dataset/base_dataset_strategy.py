@@ -12,7 +12,11 @@ import pandas as pd
 import torch
 from torch.utils.data import DataLoader, Dataset, default_collate
 
-from config.constants import DEFAULT_NUM_WORKERS, VALIDATION_SPLIT_RATIO
+from config.constants import (
+    DEFAULT_NUM_WORKERS,
+    PATHWAY_TARGET_FEATURES_FILENAME,
+    VALIDATION_SPLIT_RATIO,
+)
 from rdkit import Chem, DataStructs
 from rdkit.Chem import AllChem
 
@@ -40,7 +44,10 @@ class DrugCellResponseDataset(Dataset):
         targets: np.ndarray,
         sample_weights: np.ndarray = None,
         group_ids: np.ndarray = None,
+        auxiliary_targets: Optional[Dict[str, np.ndarray]] = None,
         cached_drug_embeddings: Optional[Dict[str, torch.Tensor]] = None,
+        pathway_features: Optional[np.ndarray] = None,
+        target_aux_features: Optional[np.ndarray] = None,
     ):
         self.smiles = smiles
         self.cell_features = torch.as_tensor(
@@ -63,7 +70,29 @@ class DrugCellResponseDataset(Dataset):
             if group_ids is not None
             else None
         )
+        self.auxiliary_targets = {
+            str(key): torch.as_tensor(
+                np.asarray(value, dtype=np.float32), dtype=torch.float32
+            )
+            for key, value in (auxiliary_targets or {}).items()
+        }
         self.cached_drug_embeddings = cached_drug_embeddings or {}
+        self.pathway_features = (
+            torch.as_tensor(
+                np.asarray(pathway_features, dtype=np.float32),
+                dtype=torch.float32,
+            )
+            if pathway_features is not None
+            else None
+        )
+        self.target_aux_features = (
+            torch.as_tensor(
+                np.asarray(target_aux_features, dtype=np.float32),
+                dtype=torch.float32,
+            )
+            if target_aux_features is not None
+            else None
+        )
 
     def __len__(self) -> int:
         return len(self.targets)
@@ -84,6 +113,14 @@ class DrugCellResponseDataset(Dataset):
 
         if self.group_ids is not None:
             result["group_id"] = self.group_ids[idx]
+
+        for key, values in self.auxiliary_targets.items():
+            result[key] = values[idx]
+
+        if self.pathway_features is not None:
+            result["pathway_features"] = self.pathway_features[idx]
+        if self.target_aux_features is not None:
+            result["target_aux_features"] = self.target_aux_features[idx]
 
         cached_embedding = self.cached_drug_embeddings.get(str(smiles))
         if cached_embedding is not None:
@@ -109,11 +146,20 @@ class BaseDatasetStrategy(ABC):
         residual_target=False,
         n_splits=1,
         omics_mask: str = "1,1,1,1",
+        use_pathway_target_features: bool = False,
+        split_order: str = "shuffle",
     ):
         """Initialize base dataset strategy state."""
         self.data_path = data_path
         self.evaluation_data_path = evaluation_data_path
         self.n_splits = max(1, int(n_splits))
+        split_order = str(split_order or "shuffle").lower()
+        if split_order not in {"shuffle", "canonical"}:
+            raise ValueError(
+                "split_order must be one of {'shuffle', 'canonical'}, "
+                f"got: {split_order!r}"
+            )
+        self.split_order = split_order
         self.hard_validation = hard_validation
         self.ood_weighting = ood_weighting
         self.residual_target = residual_target
@@ -121,10 +167,128 @@ class BaseDatasetStrategy(ABC):
         self._kgram_cache: dict = {}
         mask_vals = [int(v) for v in omics_mask.split(",")]
         self._omics_mask = np.array(mask_vals, dtype=np.float32).reshape(4, 1)
+        self.use_pathway_target_features = bool(use_pathway_target_features)
+        self._pathway_target_cache: Optional[Dict[str, object]] = None
 
     def _select_model_inputs(self, dataset_df: pd.DataFrame) -> pd.DataFrame:
         """Select model input columns for DataLoader construction."""
-        return dataset_df[["drug_name", "cell_line_name"]].copy()
+        keep = ["drug_name", "cell_line_name"]
+        if "drug_id" in dataset_df.columns:
+            keep.append("drug_id")
+        return dataset_df[keep].copy()
+
+    def _load_pathway_target_features(
+        self, data_path: str
+    ) -> Optional[Dict[str, object]]:
+        """Lazy-load pathway/target features npz. Returns None if disabled or absent."""
+        if not self.use_pathway_target_features:
+            return None
+        if self._pathway_target_cache is not None:
+            return self._pathway_target_cache
+
+        npz_path = os.path.join(
+            os.path.dirname(data_path), PATHWAY_TARGET_FEATURES_FILENAME
+        )
+        if not os.path.exists(npz_path):
+            logging.warning(
+                "Pathway/target features requested but file not found: %s. "
+                "Continuing without them.",
+                npz_path,
+            )
+            self.use_pathway_target_features = False
+            return None
+
+        npz = np.load(npz_path, allow_pickle=True)
+        pathway_by_drug_id: Dict[int, np.ndarray] = {}
+        target_by_drug_id: Dict[int, np.ndarray] = {}
+        for key in npz.files:
+            if key.startswith("pathway::"):
+                drug_id_int = int(key.split("::", 1)[1])
+                pathway_by_drug_id[drug_id_int] = np.asarray(
+                    npz[key], dtype=np.float32
+                )
+            elif key.startswith("target::"):
+                drug_id_int = int(key.split("::", 1)[1])
+                target_by_drug_id[drug_id_int] = np.asarray(
+                    npz[key], dtype=np.float32
+                )
+        pathway_vocab = (
+            [str(name) for name in npz["__pathway_vocab__"].tolist()]
+            if "__pathway_vocab__" in npz.files
+            else []
+        )
+        target_vocab = (
+            [str(name) for name in npz["__target_vocab__"].tolist()]
+            if "__target_vocab__" in npz.files
+            else []
+        )
+
+        pathway_dim = (
+            len(next(iter(pathway_by_drug_id.values())))
+            if pathway_by_drug_id
+            else len(pathway_vocab)
+        )
+        target_dim = (
+            len(next(iter(target_by_drug_id.values())))
+            if target_by_drug_id
+            else len(target_vocab)
+        )
+
+        self._pathway_target_cache = {
+            "pathway_by_drug_id": pathway_by_drug_id,
+            "target_by_drug_id": target_by_drug_id,
+            "pathway_vocab": pathway_vocab,
+            "target_vocab": target_vocab,
+            "pathway_dim": int(pathway_dim),
+            "target_dim": int(target_dim),
+        }
+        logging.info(
+            "Loaded pathway/target features from %s: %d drugs, pathway_dim=%d, "
+            "target_dim=%d.",
+            npz_path,
+            len(pathway_by_drug_id),
+            int(pathway_dim),
+            int(target_dim),
+        )
+        return self._pathway_target_cache
+
+    def _lookup_pathway_target_arrays(
+        self,
+        drug_ids: pd.Series,
+    ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        """Resolve per-row pathway/target arrays from drug_id."""
+        if not self.use_pathway_target_features or self._pathway_target_cache is None:
+            return None, None
+        cache = self._pathway_target_cache
+        pathway_dim = int(cache["pathway_dim"])
+        target_dim = int(cache["target_dim"])
+        pathway_lookup = cache["pathway_by_drug_id"]
+        target_lookup = cache["target_by_drug_id"]
+        zero_pathway = np.zeros(pathway_dim, dtype=np.float32)
+        zero_target = np.zeros(target_dim, dtype=np.float32)
+
+        drug_id_ints = pd.to_numeric(drug_ids, errors="coerce").to_numpy()
+        pathway_rows = np.empty((drug_id_ints.shape[0], pathway_dim), dtype=np.float32)
+        target_rows = np.empty((drug_id_ints.shape[0], target_dim), dtype=np.float32)
+        missing = 0
+        for idx, drug_id in enumerate(drug_id_ints):
+            if np.isnan(drug_id):
+                pathway_rows[idx] = zero_pathway
+                target_rows[idx] = zero_target
+                missing += 1
+                continue
+            key = int(drug_id)
+            pathway_rows[idx] = pathway_lookup.get(key, zero_pathway)
+            target_rows[idx] = target_lookup.get(key, zero_target)
+            if key not in pathway_lookup:
+                missing += 1
+        if missing:
+            logging.warning(
+                "Pathway/target lookup: %d/%d rows had no drug entry; using zeros.",
+                missing,
+                drug_id_ints.shape[0],
+            )
+        return pathway_rows, target_rows
 
     def _attach_cell_features(self, dataset_df: pd.DataFrame, base_dir: str) -> pd.DataFrame:
         features_path = os.path.join(base_dir, CELL_FEATURES_FILENAME)
@@ -159,10 +323,20 @@ class BaseDatasetStrategy(ABC):
             logging.error("Dataset file not found at: %s", self.data_path)
             raise
 
-        dataset_raw = dataset_raw.sample(frac=1, random_state=random_state).reset_index(
-            drop=True
-        )
-        logging.info("Dataset loaded with %d samples.", len(dataset_raw))
+        if self.split_order == "canonical":
+            dataset_raw = dataset_raw.sort_values(
+                ["cell_line_name", "drug_id"], kind="mergesort"
+            ).reset_index(drop=True)
+            logging.info(
+                "Dataset loaded with %d samples (canonical split order).",
+                len(dataset_raw),
+            )
+        else:
+            dataset_raw = dataset_raw.sample(
+                frac=1, random_state=random_state
+            ).reset_index(drop=True)
+            logging.info("Dataset loaded with %d samples.", len(dataset_raw))
+        self._load_pathway_target_features(self.data_path)
         return {"dataset": dataset_raw, "evaluation_dataset": None}
 
     def _load_gene_axis(self, data_path: str) -> List[str]:
@@ -574,10 +748,84 @@ class BaseDatasetStrategy(ABC):
 
         residual_metadata = {
             "residual_target": True,
+            "target_transform": "residual",
             "target_mean": target_mean,
             "fallback_global_mean": target_mean,
         }
         return y_train_residual, y_val_residual, y_test_residual, residual_metadata
+
+    def _maybe_apply_target_transform(
+        self,
+        x_train,
+        y_train,
+        x_val,
+        y_val,
+        x_test,
+        y_test,
+    ):
+        """Apply the residual target transform when enabled and return metadata."""
+        if self.residual_target:
+            return self._apply_global_mean_residual_targets(
+                x_train,
+                y_train,
+                x_val,
+                y_val,
+                x_test,
+                y_test,
+            )
+        return y_train, y_val, y_test, {"target_transform": "none"}
+
+    def _build_additive_auxiliary_targets(
+        self,
+        x_train: pd.DataFrame,
+        y_train: pd.DataFrame,
+    ) -> tuple[pd.DataFrame, dict[str, float]]:
+        """Build train-fold auxiliary targets in current target space."""
+        target_col = y_train.columns[0]
+        x_train_reset = self._with_drug_identity(x_train.reset_index(drop=True))
+        x_train_reset["cell_line_name"] = x_train_reset["cell_line_name"].astype(str)
+        x_train_reset["drug_identity"] = x_train_reset["drug_identity"].astype(str)
+        y_numeric = pd.to_numeric(
+            y_train[target_col], errors="coerce"
+        ).reset_index(drop=True)
+        global_mean = float(y_numeric.mean())
+        if not np.isfinite(global_mean):
+            raise ValueError("Cannot build additive auxiliary targets: train mean is non-finite.")
+
+        y_filled = y_numeric.fillna(global_mean)
+        train_with_target = x_train_reset.assign(_target=y_filled)
+        drug_means = train_with_target.groupby("drug_identity")["_target"].mean()
+        cell_means = train_with_target.groupby("cell_line_name")["_target"].mean()
+        cell_baseline = (
+            x_train_reset["cell_line_name"].map(cell_means).fillna(global_mean)
+        )
+        drug_marginal_residual = y_filled - cell_baseline
+        drug_marginal_means = (
+            x_train_reset.assign(_drug_marginal_residual=drug_marginal_residual)
+            .groupby("drug_identity")["_drug_marginal_residual"]
+            .mean()
+        )
+
+        aux = pd.DataFrame(index=x_train_reset.index)
+        aux["drug_marginal_target"] = (
+            x_train_reset["drug_identity"].map(drug_marginal_means).fillna(0.0)
+        )
+        aux["cell_effect_target"] = (
+            x_train_reset["cell_line_name"].map(cell_means).fillna(global_mean)
+            - global_mean
+        )
+        metadata = {
+            "additive_global_mean": global_mean,
+            "additive_train_drugs": float(len(drug_means)),
+            "additive_train_cells": float(len(cell_means)),
+        }
+        logging.info(
+            "Auxiliary targets prepared: global_mean=%.4f drugs=%d cells=%d",
+            global_mean,
+            len(drug_means),
+            len(cell_means),
+        )
+        return aux.astype(np.float32), metadata
 
     def _validate_r2_prerequisites(
         self,
@@ -746,15 +994,22 @@ class BaseDatasetStrategy(ABC):
     def prepare_dataset(self, dataset_dict, split_type, batch_size, random_state): ...
 
     def _filter_cells_by_active_mask(self, dataset_df: pd.DataFrame) -> pd.DataFrame:
-        """Drop cell lines with no signal in active omics channels for ablation only."""
+        """Drop cell lines with no finite non-zero signal in the active omics channels."""
         active = [i for i, v in enumerate(self._omics_mask.flatten()) if v > 0]
         if len(active) == 4:
             return dataset_df
 
+        def _channel_has_signal(arr: np.ndarray, channel_idx: int) -> bool:
+            channel = arr[channel_idx]
+            finite = np.isfinite(channel)
+            return bool(np.any(finite & (channel != 0.0)))
+
         def has_signal(arr: np.ndarray) -> bool:
             if not isinstance(arr, np.ndarray) or arr.ndim != 2:
                 return True
-            return any((arr[ch] != 0).any() for ch in active)
+            if arr.shape[0] != int(self._omics_mask.shape[0]):
+                return True
+            return any(_channel_has_signal(arr, ch) for ch in active)
 
         unique = (
             dataset_df[["cell_line_name", "cell_line_features"]]
@@ -803,6 +1058,7 @@ class BaseDatasetStrategy(ABC):
         is_training: bool = True,
         sample_weights: Optional[np.ndarray] = None,
         group_ids: Optional[np.ndarray] = None,
+        auxiliary_targets: Optional[pd.DataFrame] = None,
         return_filtered_data: bool = False,
         original_y_data_df: Optional[pd.DataFrame] = None,
         num_workers: int = DEFAULT_NUM_WORKERS,
@@ -854,6 +1110,15 @@ class BaseDatasetStrategy(ABC):
             sample_weights, "sample_weights"
         )
         group_ids_series = _optional_aligned_series(group_ids, "group_ids")
+        auxiliary_targets_reset = None
+        if auxiliary_targets is not None:
+            auxiliary_targets_reset = auxiliary_targets.reset_index(drop=True)
+            if len(auxiliary_targets_reset) != len(x_data_df_reset):
+                raise ValueError(
+                    "Mismatch in lengths of x_data_df "
+                    f"({len(x_data_df_reset)}) and auxiliary_targets "
+                    f"({len(auxiliary_targets_reset)})."
+                )
 
         valid_indices = x_data_df_reset["cell_line_name"].isin(
             cell_features_lookup.index
@@ -871,6 +1136,13 @@ class BaseDatasetStrategy(ABC):
             if group_ids_series is not None
             else None
         )
+        auxiliary_targets_filtered = None
+        if auxiliary_targets_reset is not None:
+            aux_filtered = auxiliary_targets_reset[valid_indices].reset_index(drop=True)
+            auxiliary_targets_filtered = {
+                col: aux_filtered[col].to_numpy(dtype=np.float32).reshape(-1, 1)
+                for col in aux_filtered.columns
+            }
 
         filtered_out = input_rows - len(x_data_filtered)
         if filtered_out > 0:
@@ -902,12 +1174,23 @@ class BaseDatasetStrategy(ABC):
         )
         targets = y_data_filtered.to_numpy(dtype=np.float32)
 
+        pathway_features_filtered = None
+        target_aux_features_filtered = None
+        if self.use_pathway_target_features and "drug_id" in x_data_filtered.columns:
+            (
+                pathway_features_filtered,
+                target_aux_features_filtered,
+            ) = self._lookup_pathway_target_arrays(x_data_filtered["drug_id"])
+
         dataset = DrugCellResponseDataset(
             smiles=drug_smiles,
             cell_features=cell_features,
             targets=targets,
             sample_weights=sample_weights_filtered,
             group_ids=group_ids_filtered,
+            auxiliary_targets=auxiliary_targets_filtered,
+            pathway_features=pathway_features_filtered,
+            target_aux_features=target_aux_features_filtered,
         )
 
         dataloader = DataLoader(
@@ -917,7 +1200,12 @@ class BaseDatasetStrategy(ABC):
             num_workers=num_workers,
             collate_fn=collate_fn,
             pin_memory=torch.cuda.is_available(),
+            drop_last=is_training,
         )
+
+        if not is_training and "cell_line_name" in x_data_filtered.columns:
+            dataloader.eval_cell_ids = x_data_filtered["cell_line_name"].to_numpy()
+            dataloader.eval_targets = np.asarray(targets, dtype=float).reshape(-1)
 
         drug_shape = ()
         cell_shape = cell_features.shape[1:]
@@ -954,6 +1242,7 @@ class BaseDatasetStrategy(ABC):
         y_test_actual: pd.DataFrame,
         train_sample_weights: Optional[np.ndarray] = None,
         train_group_ids: Optional[np.ndarray] = None,
+        train_auxiliary_targets: Optional[pd.DataFrame] = None,
         val_group_ids: Optional[np.ndarray] = None,
         test_group_ids: Optional[np.ndarray] = None,
         val_cell_features: Optional[Union[pd.Series, Dict[str, np.ndarray]]] = None,
@@ -986,6 +1275,7 @@ class BaseDatasetStrategy(ABC):
                 is_training=True,
                 sample_weights=train_sample_weights,
                 group_ids=train_group_ids,
+                auxiliary_targets=train_auxiliary_targets,
             )
             future_val = executor.submit(
                 self.create_data_loader,
@@ -1012,12 +1302,19 @@ class BaseDatasetStrategy(ABC):
 
             drug_shape, cell_shape, train_dataset = future_train.result()
             _, _, valid_dataset = future_val.result()
-            _, _, test_dataset, _, y_test_filtered = future_test.result()
+            _, _, test_dataset, x_test_filtered, y_test_filtered = future_test.result()
+
+        test_metadata = x_test_filtered.copy()
+        if "smiles" not in test_metadata.columns:
+            test_metadata["smiles"] = test_metadata["drug_name"].map(eval_drug_smiles)
+        test_metadata = self._with_drug_identity(test_metadata)
+        for col in y_test_filtered.columns:
+            test_metadata[col] = y_test_filtered[col].to_numpy()
 
         return (
             (drug_shape, cell_shape),
             train_dataset,
             valid_dataset,
             test_dataset,
-            y_test_filtered,
+            test_metadata,
         )
