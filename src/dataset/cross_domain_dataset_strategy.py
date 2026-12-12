@@ -53,6 +53,25 @@ class CrossDomainDatasetStrategy(BaseDatasetStrategy):
         x_val_df = x_all.iloc[val_idx]
         y_val_df = y_all.iloc[val_idx]
 
+        source_pairs = set(groups)
+        eval_pairs = self._pair_group_series(evaluation_dataset)
+        unseen_mask = ~eval_pairs.isin(source_pairs)
+        n_total = len(evaluation_dataset)
+        evaluation_dataset = evaluation_dataset.loc[unseen_mask.to_numpy()].reset_index(
+            drop=True
+        )
+        logging.info(
+            "Cross-domain evaluation: dropped %d/%d target pairs also present in the "
+            "source cohort; %d strictly unseen pairs remain.",
+            n_total - len(evaluation_dataset),
+            n_total,
+            len(evaluation_dataset),
+        )
+        if evaluation_dataset.empty:
+            raise ValueError(
+                "No evaluation pairs remain after removing overlap with the source cohort."
+            )
+
         x_test_df = self._select_model_inputs(evaluation_dataset)
         y_test_df = evaluation_dataset[["pic50"]]
 
@@ -82,17 +101,27 @@ class CrossDomainDatasetStrategy(BaseDatasetStrategy):
 
         train_axis = self._load_gene_axis(self.data_path)
         eval_axis = self._load_gene_axis(self.evaluation_data_path)
-        eval_set = set(eval_axis)
-        intersection = [g for g in train_axis if g in eval_set]
-        if not intersection:
+        train_by_key = {gene.upper(): gene for gene in train_axis}
+        eval_by_key = {gene.upper(): gene for gene in eval_axis}
+        shared_keys = [
+            key for key in (gene.upper() for gene in train_axis) if key in eval_by_key
+        ]
+        if not shared_keys:
             raise ValueError(
                 "No overlapping genes between training and evaluation axes."
             )
+        logging.info(
+            "Cross-domain gene axis: %d genes shared between the source (%d) and "
+            "target (%d) cohorts.",
+            len(shared_keys),
+            len(train_axis),
+            len(eval_axis),
+        )
         cell_features_lookup = self._align_cell_feature_lookup(
-            cell_features_lookup, train_axis, intersection
+            cell_features_lookup, train_axis, [train_by_key[k] for k in shared_keys]
         )
         eval_cell_features_lookup = self._align_cell_feature_lookup(
-            eval_cell_features_lookup, eval_axis, intersection
+            eval_cell_features_lookup, eval_axis, [eval_by_key[k] for k in shared_keys]
         )
 
         allowed_cols = {"drug_name", "cell_line_name", "pic50", "smiles"}
@@ -107,18 +136,19 @@ class CrossDomainDatasetStrategy(BaseDatasetStrategy):
         y_test_actual = y_test.copy()
         fold_metadata = {"fold_idx": 1, "n_splits": 1}
 
-        if self.residual_target:
-            y_train, y_val, y_test, residual_metadata = (
-                self._apply_global_mean_residual_targets(
-                    x_train,
-                    y_train,
-                    x_val,
-                    y_val,
-                    x_test,
-                    y_test,
-                )
-            )
-            fold_metadata.update(residual_metadata)
+        y_train, y_val, y_test, transform_metadata = self._maybe_apply_target_transform(
+            x_train,
+            y_train,
+            x_val,
+            y_val,
+            x_test,
+            y_test,
+        )
+        fold_metadata.update(transform_metadata)
+        train_auxiliary_targets, auxiliary_metadata = (
+            self._build_additive_auxiliary_targets(x_train, y_train)
+        )
+        fold_metadata.update(auxiliary_metadata)
 
         combined_df = pd.concat([dataset, evaluation_dataset], ignore_index=True)
         train_cell_ids, val_cell_ids, test_cell_ids = self._encode_cell_identities(
@@ -156,7 +186,25 @@ class CrossDomainDatasetStrategy(BaseDatasetStrategy):
             y_test_actual=y_test_actual,
             train_sample_weights=train_sample_weights,
             train_group_ids=train_cell_ids,
+            train_auxiliary_targets=train_auxiliary_targets,
             val_group_ids=val_cell_ids,
             test_group_ids=test_cell_ids,
         )
-        yield (*result, fold_metadata)
+        (
+            loader_shapes,
+            train_dataset,
+            valid_dataset,
+            test_dataset,
+            y_test_filtered_with_metadata,
+        ) = result
+        target_col = y_test_actual.columns[0]
+        fold_metadata["test_metadata"] = y_test_filtered_with_metadata.copy()
+        y_test_filtered = y_test_filtered_with_metadata[[target_col]].copy()
+        yield (
+            loader_shapes,
+            train_dataset,
+            valid_dataset,
+            test_dataset,
+            y_test_filtered,
+            fold_metadata,
+        )
