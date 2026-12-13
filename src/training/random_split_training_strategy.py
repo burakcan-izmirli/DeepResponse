@@ -11,11 +11,11 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from src.evaluation import evaluate_test_metrics
 from src.models import create_model
 from src.repurposing.inference_engine import RepurposingInferenceEngine
 from src.training.base_training_strategy import (
     BaseTrainingStrategy,
+    pathway_target_model_kwargs,
 )
 
 
@@ -65,6 +65,13 @@ class RandomSplitTrainingStrategy(BaseTrainingStrategy):
                     dropout=strategy_creator.dropout,
                     force_cell_blind=strategy_creator.force_cell_blind,
                     fusion_type=strategy_creator.fusion_type,
+                    drug_representation_mode=strategy_creator.drug_representation_mode,
+                    graph_encoder_type=strategy_creator.graph_encoder_type,
+                    graph_hidden_dim=int(strategy_creator.graph_hidden_dim),
+                    graph_num_layers=int(strategy_creator.graph_num_layers),
+                    graph_dropout=float(strategy_creator.graph_dropout),
+                    view_fusion=strategy_creator.view_fusion,
+                    view_dropout=float(strategy_creator.view_dropout),
                     modality_dropout_drug=strategy_creator.modality_dropout_drug,
                     modality_dropout_cell=strategy_creator.modality_dropout_cell,
                     modality_dropout_schedule=strategy_creator.modality_dropout_schedule,
@@ -73,6 +80,10 @@ class RandomSplitTrainingStrategy(BaseTrainingStrategy):
                     output_center=strategy_creator.bounded_output_center,
                     output_scale=strategy_creator.bounded_output_scale,
                     output_tau=strategy_creator.bounded_output_tau,
+                    response_decomposition=str(
+                        getattr(strategy_creator, "response_decomposition", "none")
+                    ),
+                    **pathway_target_model_kwargs(strategy_creator),
                     device=self.device,
                 )
                 buf = io.BytesIO()
@@ -113,6 +124,7 @@ class RandomSplitTrainingStrategy(BaseTrainingStrategy):
             fold_idx,
         )
         logging.info("%s", "=" * 60)
+        self._seed_fold(strategy_creator, fold_idx)
 
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -139,6 +151,13 @@ class RandomSplitTrainingStrategy(BaseTrainingStrategy):
                 dropout=strategy_creator.dropout,
                 force_cell_blind=strategy_creator.force_cell_blind,
                 fusion_type=strategy_creator.fusion_type,
+                drug_representation_mode=strategy_creator.drug_representation_mode,
+                graph_encoder_type=strategy_creator.graph_encoder_type,
+                graph_hidden_dim=int(strategy_creator.graph_hidden_dim),
+                graph_num_layers=int(strategy_creator.graph_num_layers),
+                graph_dropout=float(strategy_creator.graph_dropout),
+                view_fusion=strategy_creator.view_fusion,
+                view_dropout=float(strategy_creator.view_dropout),
                 modality_dropout_drug=strategy_creator.modality_dropout_drug,
                 modality_dropout_cell=strategy_creator.modality_dropout_cell,
                 modality_dropout_schedule=strategy_creator.modality_dropout_schedule,
@@ -147,6 +166,10 @@ class RandomSplitTrainingStrategy(BaseTrainingStrategy):
                 output_center=strategy_creator.bounded_output_center,
                 output_scale=strategy_creator.bounded_output_scale,
                 output_tau=strategy_creator.bounded_output_tau,
+                response_decomposition=str(
+                    getattr(strategy_creator, "response_decomposition", "none")
+                ),
+                **pathway_target_model_kwargs(strategy_creator),
                 device=self.device,
             )
 
@@ -202,6 +225,26 @@ class RandomSplitTrainingStrategy(BaseTrainingStrategy):
             use_ranking=self._ranking_enabled(split_type, ranking_weight),
             ranking_weight=ranking_weight,
             ranking_group_mode=str(strategy_creator.ranking_group_mode),
+            variance_loss_weight=float(strategy_creator.variance_loss_weight),
+            variance_loss_min_ratio=float(strategy_creator.variance_loss_min_ratio),
+            response_decomposition=str(
+                getattr(strategy_creator, "response_decomposition", "none")
+            ),
+            drug_aux_loss_weight=float(
+                getattr(strategy_creator, "drug_aux_loss_weight", 0.0)
+            ),
+            drug_correlation_loss_weight=float(
+                getattr(strategy_creator, "drug_correlation_loss_weight", 0.0)
+            ),
+            cell_aux_loss_weight=float(
+                getattr(strategy_creator, "cell_aux_loss_weight", 0.0)
+            ),
+            target_aux_loss_weight=float(
+                getattr(strategy_creator, "target_aux_loss_weight", 0.0)
+            ),
+            target_aux_pos_weight=float(
+                getattr(strategy_creator, "target_aux_pos_weight", 5.0)
+            ),
             split_type=split_type,
             unfreeze_epoch=int(strategy_creator.unfreeze_epoch),
             unfreeze_layers=int(strategy_creator.unfreeze_layers),
@@ -211,42 +254,18 @@ class RandomSplitTrainingStrategy(BaseTrainingStrategy):
         )
 
         self._load_best_checkpoint(model, checkpoint_path)
-
-        y_pred = self._predict(model, test_loader)
-        y_pred = self._apply_residual_target_inverse(y_pred, fold_metadata)
-        if fold_metadata.get("residual_target"):
-            logging.info(
-                "Applied residual-target inverse transform (fold=%d).",
-                fold_idx,
-            )
-
-        y_true = self._flatten_targets(y_test_df)
-        test_metrics = evaluate_test_metrics(
-            y_true,
-            y_pred,
-            comet_logger,
-            split_type=split_type,
-            trainable_encoder_layers=int(strategy_creator.trainable_encoder_layers),
-            data_source=str(strategy_creator.data_source),
+        return self._evaluate_fold_checkpoints(
+            strategy_creator=strategy_creator,
+            model=model,
+            test_loader=test_loader,
+            y_test_df=y_test_df,
+            fold_metadata=fold_metadata,
+            train_summary=train_summary,
+            checkpoint_path=checkpoint_path,
             fold_idx=fold_idx,
-            output_dir=self._get_fold_results_dir(strategy_creator, fold_idx),
+            comet_logger=comet_logger,
+            score_selections=False,
         )
-        self._attach_best_summary_to_test_metrics(test_metrics, train_summary)
-
-        try:
-            self.prediction_manager.log_predictions(
-                model=model,
-                fold_idx=fold_idx,
-                output_dir=self._get_fold_results_dir(strategy_creator, fold_idx),
-            )
-        except Exception as exc:
-            logging.warning(
-                "Repurposing prediction export failed for fold %d (%s).",
-                fold_idx,
-                exc,
-            )
-
-        return test_metrics
 
     @staticmethod
     def _unpack_fold_data(data_fold, fold_idx: int):

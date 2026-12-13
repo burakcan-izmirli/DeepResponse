@@ -11,11 +11,15 @@ from config.defaults import DefaultConfig
 from config.constants import (
     ALLOWED_CHECKPOINT_METRICS,
     DATA_SOURCES,
+    DRUG_REPRESENTATION_MODES,
     ENCODER_POOLING_CHOICES,
     FUSION_TYPES,
+    GRAPH_ENCODER_TYPES,
     MODALITY_DROPOUT_SCHEDULES,
     RANKING_GROUP_MODES,
+    RESPONSE_DECOMPOSITIONS,
     SPLIT_TYPES,
+    VIEW_FUSION_TYPES,
 )
 
 
@@ -55,6 +59,13 @@ def argument_parser() -> argparse.Namespace:
         help="Primary data source for training",
     )
     dataset_group.add_argument(
+        "--split_order",
+        default=defaults.split_order,
+        type=str,
+        choices=["shuffle", "canonical"],
+        help="Row order before fold assignment: shuffle, or canonical (sorted by cell line and drug)",
+    )
+    dataset_group.add_argument(
         "-es",
         "--evaluation_source",
         default=defaults.evaluation_source,
@@ -84,7 +95,14 @@ def argument_parser() -> argparse.Namespace:
         dest="random_state",
         default=defaults.random_state,
         type=int,
-        help="Random seed for reproducibility (>= 0)",
+        help="Random seed for the data partition (>= 0)",
+    )
+    training_group.add_argument(
+        "--init_seed",
+        dest="init_seed",
+        default=None,
+        type=int,
+        help="Seed for weight initialisation and training order (default: --random_state)",
     )
     training_group.add_argument(
         "-bs",
@@ -125,6 +143,73 @@ def argument_parser() -> argparse.Namespace:
         default=defaults.ranking_weight,
         type=float,
         help="Weight of pairwise ranking auxiliary loss (>= 0)",
+    )
+    training_group.add_argument(
+        "--variance_loss_weight",
+        default=defaults.variance_loss_weight,
+        type=float,
+        help="Weight of prediction-variance anti-collapse loss (>= 0)",
+    )
+    training_group.add_argument(
+        "--variance_loss_min_ratio",
+        default=defaults.variance_loss_min_ratio,
+        type=float,
+        help="Minimum prediction/target std ratio encouraged by variance loss (> 0)",
+    )
+    training_group.add_argument(
+        "--drug_aux_loss_weight",
+        default=defaults.drug_aux_loss_weight,
+        type=float,
+        help="Weight of drug main-effect auxiliary loss (>= 0)",
+    )
+    training_group.add_argument(
+        "--drug_correlation_loss_weight",
+        default=defaults.drug_correlation_loss_weight,
+        type=float,
+        help="Weight of drug marginal Pearson auxiliary loss (>= 0)",
+    )
+    training_group.add_argument(
+        "--cell_aux_loss_weight",
+        default=defaults.cell_aux_loss_weight,
+        type=float,
+        help="Weight of cell main-effect auxiliary loss (>= 0)",
+    )
+    training_group.add_argument(
+        "--use_pathway_input",
+        default=defaults.use_pathway_input,
+        type=_parse_bool,
+        help=(
+            "Concatenate a projected drug-target-pathway one-hot onto the "
+            "structural drug embedding before fusion (leakage-safe metadata)"
+        ),
+    )
+    training_group.add_argument(
+        "--pathway_projection_dim",
+        default=defaults.pathway_projection_dim,
+        type=int,
+        help="Output dim of the pathway one-hot projection MLP (> 0)",
+    )
+    training_group.add_argument(
+        "--use_target_aux_loss",
+        default=defaults.use_target_aux_loss,
+        type=_parse_bool,
+        help=(
+            "Add an auxiliary multi-label head that predicts the drug-target "
+            "multi-hot from the structural embedding (supervision only, no "
+            "inference-time shortcut)"
+        ),
+    )
+    training_group.add_argument(
+        "--target_aux_loss_weight",
+        default=defaults.target_aux_loss_weight,
+        type=float,
+        help="Weight of the drug-target auxiliary BCE loss (>= 0)",
+    )
+    training_group.add_argument(
+        "--target_aux_pos_weight",
+        default=defaults.target_aux_pos_weight,
+        type=float,
+        help="Positive-class weight for the sparse drug-target BCE loss (> 0)",
     )
 
     model_group.add_argument(
@@ -187,6 +272,58 @@ def argument_parser() -> argparse.Namespace:
         choices=sorted(FUSION_TYPES),
         help="Fusion head type for combining drug and cell embeddings",
     )
+    model_group.add_argument(
+        "--drug_representation_mode",
+        default=defaults.drug_representation_mode,
+        type=str,
+        choices=sorted(DRUG_REPRESENTATION_MODES),
+        help="Drug tower representation mode",
+    )
+    model_group.add_argument(
+        "--graph_encoder_type",
+        default=defaults.graph_encoder_type,
+        type=str,
+        choices=sorted(GRAPH_ENCODER_TYPES),
+        help="Graph encoder used by dual_view_graph",
+    )
+    model_group.add_argument(
+        "--graph_hidden_dim",
+        default=defaults.graph_hidden_dim,
+        type=int,
+        help="Hidden dimension for the dual-view graph encoder (> 0)",
+    )
+    model_group.add_argument(
+        "--graph_num_layers",
+        default=defaults.graph_num_layers,
+        type=int,
+        help="Number of graph message-passing layers for dual_view_graph (> 0)",
+    )
+    model_group.add_argument(
+        "--graph_dropout",
+        default=defaults.graph_dropout,
+        type=float,
+        help="Dropout rate inside the dual-view graph encoder",
+    )
+    model_group.add_argument(
+        "--view_fusion",
+        default=defaults.view_fusion,
+        type=str,
+        choices=sorted(VIEW_FUSION_TYPES),
+        help="Fusion mechanism for 1D SELFormer and 2D graph views",
+    )
+    model_group.add_argument(
+        "--view_dropout",
+        default=defaults.view_dropout,
+        type=float,
+        help="Dropout rate inside the dual-view fusion block",
+    )
+    model_group.add_argument(
+        "--response_decomposition",
+        default=defaults.response_decomposition,
+        type=str,
+        choices=sorted(RESPONSE_DECOMPOSITIONS),
+        help="Optional response decomposition head used for anti-collapse training",
+    )
     advanced_group.add_argument(
         "--modality_dropout_drug",
         default=defaults.modality_dropout_drug,
@@ -247,6 +384,24 @@ def argument_parser() -> argparse.Namespace:
         type=float,
         help="Fraction of total epochs after which SWA averaging begins (0.0–1.0, 0 to disable)",
     )
+    advanced_group.add_argument(
+        "--swa_lr",
+        default=defaults.swa_lr,
+        type=float,
+        help="Learning rate used by SWA optimizer after averaging starts (> 0)",
+    )
+    advanced_group.add_argument(
+        "--warm_restarts_t0",
+        default=defaults.warm_restarts_t0,
+        type=int,
+        help="Initial restart period (epochs) for CosineAnnealingWarmRestarts (>= 1)",
+    )
+    advanced_group.add_argument(
+        "--warm_restarts_t_mult",
+        default=defaults.warm_restarts_t_mult,
+        type=int,
+        help="Restart period multiplier for CosineAnnealingWarmRestarts (>= 1)",
+    )
 
     advanced_group.add_argument(
         "--cache_datasets",
@@ -293,6 +448,8 @@ def argument_parser() -> argparse.Namespace:
 
 
 def _validate_parsed_args(parser: ArgumentParser, args: argparse.Namespace) -> None:
+    defaults = DefaultConfig()
+
     if args.learning_rate <= 0:
         parser.error(f"learning_rate must be positive, got: {args.learning_rate}")
     if args.batch_size <= 0:
@@ -307,6 +464,24 @@ def _validate_parsed_args(parser: ArgumentParser, args: argparse.Namespace) -> N
         parser.error(f"patience must be positive, got: {args.patience}")
     if args.ranking_weight < 0:
         parser.error(f"ranking_weight must be non-negative, got: {args.ranking_weight}")
+    if args.variance_loss_weight < 0:
+        parser.error(
+            "variance_loss_weight must be non-negative, "
+            f"got: {args.variance_loss_weight}"
+        )
+    if args.variance_loss_min_ratio <= 0:
+        parser.error(
+            "variance_loss_min_ratio must be positive, "
+            f"got: {args.variance_loss_min_ratio}"
+        )
+    for name in (
+        "drug_aux_loss_weight",
+        "drug_correlation_loss_weight",
+        "cell_aux_loss_weight",
+    ):
+        value = getattr(args, name)
+        if value < 0:
+            parser.error(f"{name} must be non-negative, got: {value}")
     if not (0.0 <= args.dropout < 1.0):
         parser.error(f"dropout must be in [0.0, 1.0), got: {args.dropout}")
     if not (0.0 <= args.modality_dropout_drug < 1.0):
@@ -344,6 +519,33 @@ def _validate_parsed_args(parser: ArgumentParser, args: argparse.Namespace) -> N
             "trainable_encoder_layers must be >= -1 "
             f"(got: {args.trainable_encoder_layers})"
         )
+    if args.graph_hidden_dim <= 0:
+        parser.error(f"graph_hidden_dim must be positive, got: {args.graph_hidden_dim}")
+    if args.graph_num_layers <= 0:
+        parser.error(f"graph_num_layers must be positive, got: {args.graph_num_layers}")
+    if not (0.0 <= args.graph_dropout < 1.0):
+        parser.error(f"graph_dropout must be in [0.0, 1.0), got: {args.graph_dropout}")
+    if not (0.0 <= args.view_dropout < 1.0):
+        parser.error(f"view_dropout must be in [0.0, 1.0), got: {args.view_dropout}")
+    if args.pathway_projection_dim <= 0:
+        parser.error(
+            "pathway_projection_dim must be positive, "
+            f"got: {args.pathway_projection_dim}"
+        )
+    if args.target_aux_loss_weight < 0:
+        parser.error(
+            "target_aux_loss_weight must be >= 0, "
+            f"got: {args.target_aux_loss_weight}"
+        )
+    if args.target_aux_pos_weight <= 0:
+        parser.error(
+            "target_aux_pos_weight must be > 0, "
+            f"got: {args.target_aux_pos_weight}"
+        )
+    if args.use_target_aux_loss and args.target_aux_loss_weight <= 0:
+        parser.error(
+            "use_target_aux_loss=True requires target_aux_loss_weight > 0."
+        )
 
     if args.unfreeze_epoch >= 0 and args.unfreeze_epoch >= args.epochs:
         parser.error("unfreeze_epoch must be less than total epochs or -1 to disable.")
@@ -376,6 +578,22 @@ def _validate_parsed_args(parser: ArgumentParser, args: argparse.Namespace) -> N
         parser.error(
             "residual_target is currently supported only for "
             "drug_stratified and drug_cell_stratified."
+        )
+
+    additive_weights = (
+        args.drug_aux_loss_weight,
+        args.drug_correlation_loss_weight,
+        args.cell_aux_loss_weight,
+    )
+    if args.response_decomposition == "none" and any(weight > 0.0 for weight in additive_weights):
+        parser.error(
+            "decomposition auxiliary weights require "
+            "--response_decomposition dual_view_additive."
+        )
+    bounded_output = getattr(args, "bounded_output", defaults.bounded_output)
+    if args.response_decomposition == "dual_view_additive" and bounded_output != "none":
+        parser.error(
+            f"response_decomposition={args.response_decomposition} requires bounded_output=none."
         )
 
     logging.info("Argument validation passed on %s data", args.data_source)

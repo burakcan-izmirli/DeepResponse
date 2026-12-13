@@ -136,6 +136,42 @@ def log_configuration(args: Namespace) -> None:
                 args, "force_cell_blind", defaults.force_cell_blind
             ),
             "fusion_type": getattr(args, "fusion_type", defaults.fusion_type),
+            "drug_representation_mode": getattr(
+                args,
+                "drug_representation_mode",
+                defaults.drug_representation_mode,
+            ),
+            "graph_encoder_type": getattr(
+                args,
+                "graph_encoder_type",
+                defaults.graph_encoder_type,
+            ),
+            "graph_hidden_dim": getattr(
+                args,
+                "graph_hidden_dim",
+                defaults.graph_hidden_dim,
+            ),
+            "graph_num_layers": getattr(
+                args,
+                "graph_num_layers",
+                defaults.graph_num_layers,
+            ),
+            "graph_dropout": getattr(
+                args,
+                "graph_dropout",
+                defaults.graph_dropout,
+            ),
+            "view_fusion": getattr(args, "view_fusion", defaults.view_fusion),
+            "view_dropout": getattr(
+                args,
+                "view_dropout",
+                defaults.view_dropout,
+            ),
+            "response_decomposition": getattr(
+                args,
+                "response_decomposition",
+                defaults.response_decomposition,
+            ),
             "modality_dropout_drug": getattr(
                 args, "modality_dropout_drug", defaults.modality_dropout_drug
             ),
@@ -158,6 +194,46 @@ def log_configuration(args: Namespace) -> None:
                 args, "bounded_output_tau", defaults.bounded_output_tau
             ),
             "ranking_weight": getattr(args, "ranking_weight", defaults.ranking_weight),
+            "variance_loss_weight": getattr(
+                args,
+                "variance_loss_weight",
+                defaults.variance_loss_weight,
+            ),
+            "variance_loss_min_ratio": getattr(
+                args,
+                "variance_loss_min_ratio",
+                defaults.variance_loss_min_ratio,
+            ),
+            "drug_aux_loss_weight": getattr(
+                args,
+                "drug_aux_loss_weight",
+                defaults.drug_aux_loss_weight,
+            ),
+            "drug_correlation_loss_weight": getattr(
+                args,
+                "drug_correlation_loss_weight",
+                defaults.drug_correlation_loss_weight,
+            ),
+            "cell_aux_loss_weight": getattr(
+                args,
+                "cell_aux_loss_weight",
+                defaults.cell_aux_loss_weight,
+            ),
+            "use_pathway_input": getattr(
+                args, "use_pathway_input", defaults.use_pathway_input
+            ),
+            "pathway_projection_dim": getattr(
+                args, "pathway_projection_dim", defaults.pathway_projection_dim
+            ),
+            "use_target_aux_loss": getattr(
+                args, "use_target_aux_loss", defaults.use_target_aux_loss
+            ),
+            "target_aux_loss_weight": getattr(
+                args, "target_aux_loss_weight", defaults.target_aux_loss_weight
+            ),
+            "target_aux_pos_weight": getattr(
+                args, "target_aux_pos_weight", defaults.target_aux_pos_weight
+            ),
             "ranking_group_mode": getattr(
                 args, "ranking_group_mode", defaults.ranking_group_mode
             ),

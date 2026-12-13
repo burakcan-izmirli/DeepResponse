@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -12,6 +13,8 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
+from scipy.stats import spearmanr
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -35,7 +38,9 @@ from config.constants import (
     WARM_RESTART_T_MULT,
 )
 from config.defaults import DefaultConfig
-from src.evaluation import compute_metrics
+from src.evaluation import compute_metrics, evaluate_test_metrics
+from src.models import resolve_pathway_target_dims
+from utils.seed_setter import set_seed
 
 
 def _numpy_to_native(obj):
@@ -91,6 +96,72 @@ def pairwise_ranking_loss(
     return ranking, n_valid
 
 
+def pearson_correlation_loss(
+    y_true: torch.Tensor,
+    y_pred: torch.Tensor,
+    eps: float = 1e-8,
+) -> torch.Tensor:
+    """Batch Pearson loss, minimized when predictions are linearly correlated."""
+    y_true = y_true.reshape(-1)
+    y_pred = y_pred.reshape(-1)
+    if y_true.numel() < 3:
+        return torch.tensor(0.0, device=y_true.device)
+
+    true_centered = y_true - y_true.mean()
+    pred_centered = y_pred - y_pred.mean()
+    denom = true_centered.norm() * pred_centered.norm()
+    if float(denom.detach().cpu()) <= eps:
+        return torch.tensor(0.0, device=y_true.device)
+    corr = (true_centered * pred_centered).sum() / denom.clamp(min=eps)
+    return 1.0 - corr.clamp(min=-1.0, max=1.0)
+
+
+def prediction_variance_loss(
+    y_true: torch.Tensor,
+    y_pred: torch.Tensor,
+    min_ratio: float = 0.8,
+    eps: float = 1e-8,
+) -> torch.Tensor:
+    """Penalize under-dispersed predictions relative to target batch variance."""
+    y_true = y_true.reshape(-1)
+    y_pred = y_pred.reshape(-1)
+    if y_true.numel() < 3:
+        return torch.tensor(0.0, device=y_true.device)
+
+    target_std = y_true.std(unbiased=False)
+    pred_std = y_pred.std(unbiased=False)
+    if float(target_std.detach().cpu()) <= eps:
+        return torch.tensor(0.0, device=y_true.device)
+    desired_std = float(min_ratio) * target_std
+    shortfall = torch.relu(desired_std - pred_std)
+    return (shortfall / target_std.clamp(min=eps)).pow(2)
+
+
+def pathway_target_model_kwargs(strategy_creator) -> dict:
+    """Resolve pathway-input / target-aux-loss model kwargs from config + npz."""
+    use_pathway_input = bool(getattr(strategy_creator, "use_pathway_input", False))
+    use_target_aux_loss = bool(
+        getattr(strategy_creator, "use_target_aux_loss", False)
+    )
+    if not use_pathway_input and not use_target_aux_loss:
+        return {
+            "use_pathway_input": False,
+            "use_target_aux_loss": False,
+        }
+    pathway_dim, target_dim = resolve_pathway_target_dims(
+        str(strategy_creator.data_source)
+    )
+    return {
+        "use_pathway_input": use_pathway_input and pathway_dim > 0,
+        "pathway_input_dim": pathway_dim,
+        "pathway_projection_dim": int(
+            getattr(strategy_creator, "pathway_projection_dim", 32)
+        ),
+        "use_target_aux_loss": use_target_aux_loss and target_dim > 0,
+        "target_aux_dim": target_dim,
+    }
+
+
 class EarlyStopping:
     """Early stopping with patience."""
 
@@ -132,6 +203,7 @@ class BestValidationState:
 
     val_loss: float
     val_pcc: float
+    val_scc: float
     val_r2: float
     monitor_score: float
 
@@ -223,6 +295,7 @@ class BaseTrainingStrategy(ABC):
         best_state = BestValidationState(
             val_loss=float("inf"),
             val_pcc=-float("inf"),
+            val_scc=-float("inf"),
             val_r2=-float("inf"),
             monitor_score=(-float("inf") if monitor_mode == "max" else float("inf")),
         )
@@ -260,9 +333,11 @@ class BaseTrainingStrategy(ABC):
         model: nn.Module,
         optimizer: optim.Optimizer,
         checkpoint_path: str,
+        save_optimizer_state: bool = False,
     ) -> tuple[float, bool]:
         """Update best-state and persist checkpoint when monitor improves."""
         val_pcc = float(val_metrics["pcc"])
+        val_scc = float(val_metrics["scc"])
         val_r2 = float(val_metrics["r2"])
         monitor_score = self._monitor_score_from_validation(
             monitor_metric=monitor_metric,
@@ -280,21 +355,22 @@ class BaseTrainingStrategy(ABC):
         best_state.monitor_score = monitor_score
         best_state.val_loss = float(val_loss)
         best_state.val_pcc = val_pcc
+        best_state.val_scc = val_scc
         best_state.val_r2 = val_r2
-        torch.save(
-            {
-                "epoch": epoch,
-                "model_state_dict": model.state_dict(),
-                "optimizer_state_dict": optimizer.state_dict(),
-                "val_metrics": val_metrics,
-                "val_loss": val_loss,
-                "val_pcc": val_pcc,
-                "val_r2": val_r2,
-                "monitor_metric": monitor_metric,
-                "monitor_score": float(monitor_score),
-            },
-            checkpoint_path,
-        )
+        payload = {
+            "epoch": epoch,
+            "model_state_dict": model.state_dict(),
+            "val_metrics": val_metrics,
+            "val_loss": val_loss,
+            "val_pcc": val_pcc,
+            "val_scc": val_scc,
+            "val_r2": val_r2,
+            "monitor_metric": monitor_metric,
+            "monitor_score": float(monitor_score),
+        }
+        if save_optimizer_state:
+            payload["optimizer_state_dict"] = optimizer.state_dict()
+        torch.save(payload, checkpoint_path)
         return monitor_score, True
 
     @staticmethod
@@ -304,12 +380,13 @@ class BaseTrainingStrategy(ABC):
     ) -> None:
         """Log best-model checkpoint event."""
         logging.info(
-            "  ✓ Best model saved (%s=%.4f, Val Loss=%.4f, R2=%.4f, PCC=%.4f)",
+            "  ✓ Best model saved (%s=%.4f, Val Loss=%.4f, R2=%.4f, PCC=%.4f, SCC=%.4f)",
             monitor_metric,
             best_state.monitor_score,
             best_state.val_loss,
             best_state.val_r2,
             best_state.val_pcc,
+            best_state.val_scc,
         )
 
     @staticmethod
@@ -340,6 +417,7 @@ class BaseTrainingStrategy(ABC):
         return {
             "best_val_loss": float(best_state.val_loss),
             "best_val_pcc": float(best_state.val_pcc),
+            "best_val_scc": float(best_state.val_scc),
             "best_val_r2": float(best_state.val_r2),
             "best_monitor_metric": str(monitor_metric),
             "best_monitor_score": float(best_state.monitor_score),
@@ -354,6 +432,7 @@ class BaseTrainingStrategy(ABC):
         keys = (
             "best_val_loss",
             "best_val_pcc",
+            "best_val_scc",
             "best_val_r2",
             "best_monitor_metric",
             "best_monitor_score",
@@ -573,6 +652,50 @@ class BaseTrainingStrategy(ABC):
         model.set_output_bounds(center=center, scale=scale, tau=tau)
         logging.info("Bounded output configured: mode=%s center=%.4f scale=%.4f tau=%.4f", bounded_output_mode, center, scale, tau)
 
+    @staticmethod
+    def _seed_fold(strategy_creator, fold_idx: int) -> None:
+        """Seed fold training randomness from init_seed (fallback random_state) and the fold index."""
+        init_seed = getattr(strategy_creator, "init_seed", None)
+        if init_seed is None:
+            init_seed = strategy_creator.random_state
+        fold_seed = int(init_seed) * 100 + int(fold_idx)
+        set_seed(fold_seed)
+        logging.info(
+            "Fold %d training seed=%d (init_seed=%s, partition_seed=%s)",
+            fold_idx,
+            fold_seed,
+            init_seed,
+            strategy_creator.random_state,
+        )
+
+    def _configure_additive_decomposition(
+        self,
+        model: nn.Module,
+        train_loader: DataLoader,
+        response_decomposition: str,
+    ) -> None:
+        """Configure additive prediction baseline from train-fold target statistics."""
+        if response_decomposition != "dual_view_additive":
+            return
+        if not hasattr(model, "set_additive_global_mean"):
+            raise ValueError(
+                f"{response_decomposition} requested but model does not support it."
+            )
+
+        targets = self._extract_targets_from_train_loader(train_loader)
+        finite = np.isfinite(targets)
+        if not finite.any():
+            raise ValueError(
+                f"Cannot configure {response_decomposition}: train targets are non-finite."
+            )
+        global_mean = float(targets[finite].mean())
+        model.set_additive_global_mean(global_mean)
+        logging.info(
+            "%s decomposition enabled: global_mean=%.4f",
+            response_decomposition,
+            global_mean,
+        )
+
     def _create_optimizer(self, model: nn.Module, lr: float, weight_decay: float) -> optim.Optimizer:
         """Create AdamW optimizer, skipping frozen params."""
         encoder_params = []
@@ -629,11 +752,24 @@ class BaseTrainingStrategy(ABC):
             return cached.to(self.device)
         return model.drug_encoder.encode_smiles(batch["smiles"]).to(self.device)
 
-    def _forward_batch(self, model: nn.Module, batch) -> torch.Tensor:
+    def _forward_batch(
+        self,
+        model: nn.Module,
+        batch,
+        return_components: bool = False,
+    ) -> torch.Tensor | dict[str, torch.Tensor]:
         """Run a single model forward pass for a prepared batch."""
         cell_features = batch["cell_features"].to(self.device)
         drug_emb = self._resolve_drug_embedding(batch, model)
-        return model(drug_emb, cell_features)
+        pathway_features = batch.get("pathway_features")
+        if pathway_features is not None:
+            pathway_features = pathway_features.to(self.device)
+        return model(
+            drug_emb,
+            cell_features,
+            return_components=return_components,
+            pathway_features=pathway_features,
+        )
 
     @torch.no_grad()
     def _update_bn_for_swa(
@@ -657,7 +793,12 @@ class BaseTrainingStrategy(ABC):
         for batch in loader:
             cell_features = batch["cell_features"].to(self.device)
             drug_emb = self._resolve_drug_embedding(batch, base_model)
-            swa_model.module(drug_emb, cell_features)
+            pathway_features = batch.get("pathway_features")
+            if pathway_features is not None:
+                pathway_features = pathway_features.to(self.device)
+            swa_model.module(
+                drug_emb, cell_features, pathway_features=pathway_features
+            )
 
         for module, momentum in momenta.items():
             module.momentum = momentum
@@ -665,6 +806,12 @@ class BaseTrainingStrategy(ABC):
     def _batch_targets(self, batch) -> torch.Tensor:
         """Extract response targets from a batch."""
         return batch["response"].to(self.device).reshape(-1, 1)
+
+    def _batch_optional_targets(self, batch, key: str) -> torch.Tensor | None:
+        values = batch.get(key)
+        if values is None:
+            return None
+        return values.to(self.device).reshape(-1, 1)
 
     @staticmethod
     def _tensor_to_numpy(tensor: torch.Tensor) -> np.ndarray:
@@ -678,15 +825,16 @@ class BaseTrainingStrategy(ABC):
         all_predictions = []
         all_targets = []
         total_loss = 0.0
-        n_batches = 0
+        n_samples = 0
 
         for batch in data_loader:
             targets = self._batch_targets(batch)
             predictions = self._forward_batch(model, batch)
             loss = criterion_eval(predictions, targets)
 
-            total_loss += float(loss.item())
-            n_batches += 1
+            batch_n = int(targets.shape[0])
+            total_loss += float(loss.item()) * batch_n
+            n_samples += batch_n
             all_predictions.append(self._tensor_to_numpy(predictions))
             all_targets.append(self._tensor_to_numpy(targets))
 
@@ -695,10 +843,233 @@ class BaseTrainingStrategy(ABC):
 
         all_predictions_np = np.concatenate(all_predictions, axis=0).flatten()
         all_targets_np = np.concatenate(all_targets, axis=0).flatten()
-        avg_loss = total_loss / max(1, n_batches)
+        avg_loss = total_loss / max(1, n_samples)
         metrics = compute_metrics(all_targets_np, all_predictions_np, binary_threshold=BINARY_THRESHOLD)
         metrics["loss"] = float(avg_loss)
+        cell_ids = getattr(data_loader, "eval_cell_ids", None)
+        eval_targets = getattr(data_loader, "eval_targets", None)
+        if cell_ids is not None and eval_targets is not None:
+            if len(cell_ids) != len(all_targets_np):
+                raise RuntimeError(
+                    f"evaluation alignment broken: {len(cell_ids)} cell ids vs "
+                    f"{len(all_targets_np)} predictions")
+            if not np.allclose(eval_targets, all_targets_np, atol=1e-4, rtol=0):
+                raise RuntimeError(
+                    "evaluation alignment broken: loader targets do not match the "
+                    "prediction order, so per-cell grouping would be wrong")
+        if cell_ids is not None and len(cell_ids) == len(all_targets_np):
+            value, n_groups = self._per_cell_scc(all_targets_np, all_predictions_np, cell_ids)
+            metrics["per_cell_scc"] = value
+            metrics["per_cell_scc_n_groups"] = n_groups
         return float(avg_loss), metrics
+
+    def _update_selection_checkpoints(
+        self,
+        *,
+        val_metrics: dict,
+        val_loss: float,
+        epoch: int,
+        model: nn.Module,
+        checkpoint_path: str,
+        state: dict,
+    ) -> None:
+        """Save rolling best-validation-RMSE and per-cell-SCC checkpoints beside the main one."""
+        candidates = (
+            ("val_rmse", float(val_metrics.get("rmse", float("nan"))), "min"),
+            ("val_per_cell_scc", float(val_metrics.get("per_cell_scc", float("nan"))), "max"),
+        )
+        for name, score, mode in candidates:
+            if not np.isfinite(score):
+                continue
+            best = state.get(name, {}).get("score")
+            better = (best is None
+                      or (score < best if mode == "min" else score > best))
+            if not better:
+                continue
+            record = {
+                "score": score,
+                "epoch": epoch,
+                "selection_rule": f"best {name} ({mode})",
+                "val_loss": val_loss,
+                "val_rmse": float(val_metrics.get("rmse", float("nan"))),
+                "val_flat_pcc": float(val_metrics.get("pcc", float("nan"))),
+                "val_flat_scc": float(val_metrics.get("scc", float("nan"))),
+                "val_per_cell_scc": float(val_metrics.get("per_cell_scc", float("nan"))),
+                "n_valid_cells": int(val_metrics.get("per_cell_scc_n_groups", 0)),
+            }
+            state[name] = record
+            torch.save(
+                {"model_state_dict": model.state_dict(), **record},
+                f"{checkpoint_path}.sel_{name}",
+            )
+
+    def _score_selection_checkpoints(
+        self,
+        *,
+        checkpoint_path: str,
+        model: nn.Module,
+        test_loader,
+        fold_metadata: dict,
+        fold_results_dir,
+        collect_components: bool,
+        fold_idx,
+        partition_seed: int = -1,
+        init_seed: int = -1,
+    ) -> None:
+        """Write test predictions for each validation-selection checkpoint."""
+        import glob
+        import json as _json
+
+        for path in sorted(glob.glob(f"{checkpoint_path}.sel_*")):
+            selection = path.rsplit(".sel_", 1)[-1]
+            try:
+                ckpt = torch.load(path, map_location="cpu", weights_only=False)
+                model.load_state_dict(ckpt["model_state_dict"])
+            except Exception as exc:
+                logging.warning("Could not load selection checkpoint %s: %s", path, exc)
+                continue
+
+            y_pred, _ = self._predict_with_components(
+                model, test_loader, collect_components=collect_components
+            )
+            y_pred = self._apply_target_inverse_transform(y_pred, fold_metadata)
+
+            meta = fold_metadata.get("test_metadata")
+            if meta is None:
+                logging.warning("No test metadata; cannot write predictions for %s", selection)
+                continue
+            frame = pd.DataFrame(meta).reset_index(drop=True).copy()
+            if len(frame) != len(y_pred):
+                logging.warning(
+                    "Selection '%s': %d metadata rows vs %d predictions — not written",
+                    selection, len(frame), len(y_pred),
+                )
+                continue
+            frame["y_pred"] = np.asarray(y_pred).reshape(-1)
+            if "pic50" in frame.columns and "y_true" not in frame.columns:
+                frame["y_true"] = frame["pic50"].astype(float)
+            frame.insert(0, "checkpoint_epoch", ckpt.get("epoch"))
+            frame.insert(0, "selection", selection)
+            frame.insert(0, "fold", fold_idx)
+            frame.insert(0, "init_seed", init_seed)
+            frame.insert(0, "partition_seed", partition_seed)
+            frame.insert(0, "method", "DeepResponse")
+
+            out_dir = Path(fold_results_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            frame.to_csv(out_dir / f"sample_predictions_{selection}.csv", index=False)
+            provenance = {k: v for k, v in ckpt.items() if k != "model_state_dict"}
+            provenance.update({
+                "method": "DeepResponse",
+                "fold": fold_idx,
+                "partition_seed": partition_seed,
+                "init_seed": init_seed,
+                "checkpoint_sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest(),
+                "test_row_count": int(len(frame)),
+                "training_completed": True,
+            })
+            (out_dir / f"selection_provenance_{selection}.json").write_text(
+                _json.dumps(provenance, indent=2, default=str)
+            )
+            logging.info(
+                "Selection '%s': scored test at epoch %s, %d rows",
+                selection, ckpt.get("epoch"), len(frame),
+            )
+
+    def _evaluate_fold_checkpoints(
+        self,
+        *,
+        strategy_creator,
+        model: nn.Module,
+        test_loader: DataLoader,
+        y_test_df,
+        fold_metadata: dict,
+        train_summary: dict,
+        checkpoint_path: str,
+        fold_idx: int,
+        comet_logger,
+        score_selections: bool,
+    ) -> dict:
+        """Score the best, selection and SWA checkpoints on the test fold and export repurposing predictions."""
+        collect_components = (
+            str(getattr(strategy_creator, "response_decomposition", "none"))
+            == "dual_view_additive"
+        )
+        y_true = self._flatten_targets(y_test_df)
+        fold_results_dir = self._get_fold_results_dir(strategy_creator, fold_idx)
+
+        def score(tag, output_dir, logger):
+            y_pred, components = self._predict_with_components(
+                model, test_loader, collect_components=collect_components
+            )
+            y_pred = self._apply_target_inverse_transform(y_pred, fold_metadata)
+            return evaluate_test_metrics(
+                y_true,
+                y_pred,
+                logger,
+                split_type=str(strategy_creator.split_type),
+                trainable_encoder_layers=int(strategy_creator.trainable_encoder_layers),
+                data_source=str(strategy_creator.data_source),
+                fold_idx=tag,
+                output_dir=output_dir,
+                sample_metadata=self._metadata_with_prediction_components(
+                    fold_metadata.get("test_metadata"), components
+                ),
+            )
+
+        test_metrics = score(fold_idx, fold_results_dir, comet_logger)
+        self._attach_best_summary_to_test_metrics(test_metrics, train_summary)
+
+        if score_selections:
+            init_seed = getattr(strategy_creator, "init_seed", None)
+            self._score_selection_checkpoints(
+                checkpoint_path=checkpoint_path,
+                model=model,
+                test_loader=test_loader,
+                fold_metadata=fold_metadata,
+                fold_results_dir=fold_results_dir,
+                collect_components=collect_components,
+                fold_idx=fold_idx,
+                partition_seed=int(strategy_creator.random_state),
+                init_seed=int(init_seed if init_seed is not None else strategy_creator.random_state),
+            )
+            self._load_best_checkpoint(model, checkpoint_path)
+
+        swa_checkpoint_path = str(train_summary.get("swa_checkpoint_path", ""))
+        if swa_checkpoint_path and os.path.exists(swa_checkpoint_path):
+            self._load_best_checkpoint(model, swa_checkpoint_path)
+            swa_metrics = score(f"{fold_idx}_swa", fold_results_dir / "swa", None)
+            for key, value in swa_metrics.items():
+                if isinstance(value, (int, float, np.generic)):
+                    test_metrics[f"swa_{key}"] = float(value)
+            self._load_best_checkpoint(model, checkpoint_path)
+
+        try:
+            self.prediction_manager.log_predictions(
+                model=model,
+                fold_idx=fold_idx,
+                output_dir=fold_results_dir,
+            )
+        except Exception as exc:
+            logging.warning(
+                "Repurposing prediction export failed for fold %d (%s).",
+                fold_idx,
+                exc,
+            )
+        return test_metrics
+
+    @staticmethod
+    def _per_cell_scc(y_true, y_pred, cell_ids, min_n: int = 10):
+        """Return mean per-cell Spearman over cells with at least min_n varying rows, and the cell count."""
+        frame = pd.DataFrame({"t": y_true, "p": y_pred, "c": cell_ids})
+        values = []
+        for _, group in frame.groupby("c"):
+            if len(group) < min_n or group["t"].std() == 0 or group["p"].std() == 0:
+                continue
+            rho = spearmanr(group["t"], group["p"])[0]
+            if np.isfinite(rho):
+                values.append(rho)
+        return (float(np.mean(values)) if values else float("nan")), len(values)
 
     @torch.no_grad()
     def _predict(self, model: nn.Module, data_loader: DataLoader) -> np.ndarray:
@@ -712,6 +1083,71 @@ class BaseTrainingStrategy(ABC):
             raise ValueError("Prediction DataLoader yielded no batches.")
         return np.concatenate(outputs, axis=0).flatten()
 
+    @torch.no_grad()
+    def _predict_with_components(
+        self,
+        model: nn.Module,
+        data_loader: DataLoader,
+        collect_components: bool = False,
+    ) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+        """Run inference and optionally collect per-sample component diagnostics."""
+        if not collect_components:
+            return self._predict(model, data_loader), {}
+
+        model.eval()
+        outputs = []
+        component_chunks: dict[str, list[np.ndarray]] = {}
+        for batch in data_loader:
+            components = self._forward_batch(model, batch, return_components=True)
+            predictions = components["prediction"]
+            outputs.append(self._tensor_to_numpy(predictions))
+            for key in (
+                "drug_effect",
+                "cell_effect",
+                "interaction",
+                "selformer_view_weight",
+                "graph_view_weight",
+            ):
+                value = components.get(key)
+                if value is None:
+                    continue
+                component_chunks.setdefault(key, []).append(self._tensor_to_numpy(value))
+
+        if not outputs:
+            raise ValueError("Prediction DataLoader yielded no batches.")
+
+        predictions_np = np.concatenate(outputs, axis=0).flatten()
+        components_np = {
+            key: np.concatenate(chunks, axis=0).flatten()
+            for key, chunks in component_chunks.items()
+            if chunks
+        }
+        return predictions_np, components_np
+
+    @staticmethod
+    def _metadata_with_prediction_components(
+        sample_metadata,
+        components: dict[str, np.ndarray],
+    ):
+        """Attach prediction component diagnostics to metadata artifact."""
+        if not components:
+            return sample_metadata
+        if sample_metadata is None or not isinstance(sample_metadata, pd.DataFrame):
+            return sample_metadata
+        out = sample_metadata.reset_index(drop=True).copy()
+        for key, values in components.items():
+            values = np.asarray(values).reshape(-1)
+            if len(values) != len(out):
+                logging.warning(
+                    "Skipping component column %s due length mismatch (%d != %d).",
+                    key,
+                    len(values),
+                    len(out),
+                )
+                continue
+            out[key] = values
+        return out
+
     def _enable_cached_drug_embeddings(
         self,
         strategy_creator,
@@ -721,6 +1157,14 @@ class BaseTrainingStrategy(ABC):
         test_loader: DataLoader,
     ) -> None:
         """Pre-compute and cache drug embeddings when encoder is frozen."""
+        drug_representation_mode = str(
+            getattr(strategy_creator, "drug_representation_mode", "selformer")
+        )
+        if drug_representation_mode in {
+            "dual_view_graph",
+            "graph_only",
+        }:
+            return
         has_staged_unfreeze = int(strategy_creator.unfreeze_epoch) >= 0 and int(strategy_creator.unfreeze_layers) > 0
         if int(strategy_creator.trainable_encoder_layers) != 0 or has_staged_unfreeze:
             return
@@ -798,6 +1242,38 @@ class BaseTrainingStrategy(ABC):
 
     def _get_fold_results_dir(self, strategy_creator, fold_idx: int) -> Path:
         return self._get_run_dir(strategy_creator, create=False) / "results" / str(fold_idx)
+
+    @staticmethod
+    def _save_swa_checkpoint(
+        *,
+        model_state_dict: dict,
+        checkpoint_path: str,
+        base_checkpoint: dict | None = None,
+        swa_n_averaged: int = 0,
+    ) -> None:
+        """Save SWA weights without mutating the best-validation checkpoint."""
+        payload = dict(base_checkpoint or {})
+        payload["model_state_dict"] = model_state_dict
+        payload["swa"] = True
+        payload["swa_n_averaged"] = int(swa_n_averaged)
+        torch.save(payload, checkpoint_path)
+
+    @staticmethod
+    def _apply_target_inverse_transform(
+        predictions: np.ndarray,
+        fold_metadata: dict,
+    ) -> np.ndarray:
+        """Inverse-transform predictions when residual targets were used."""
+        transform = str(fold_metadata.get("target_transform", "none")).lower()
+        if transform == "residual" or fold_metadata.get("residual_target"):
+            target_mean = float(
+                fold_metadata.get(
+                    "target_mean",
+                    fold_metadata.get("fallback_global_mean", 0.0),
+                )
+            )
+            return predictions + target_mean
+        return predictions
 
     @staticmethod
     def _compute_cv_stats(all_fold_results: list[dict]) -> tuple[dict[str, float], dict[str, float]]:
@@ -879,16 +1355,52 @@ class BaseTrainingStrategy(ABC):
         use_ranking: bool,
         ranking_weight: float,
         ranking_group_mode: str,
+        variance_loss_weight: float,
+        variance_loss_min_ratio: float,
+        response_decomposition: str,
+        drug_aux_loss_weight: float,
+        drug_correlation_loss_weight: float,
+        cell_aux_loss_weight: float,
         split_type: str,
         unfreeze_epoch: int,
         unfreeze_layers: int,
         unfreeze_lr_factor: float,
         swa_start_pct: float = 0.0,
         swa_lr: float = 1e-5,
+        target_aux_loss_weight: float = 0.0,
+        target_aux_pos_weight: float = 5.0,
     ) -> dict[str, float | str]:
         """Shared training loop used by all training strategies."""
         criterion_train = nn.SmoothL1Loss(reduction="none")
         criterion_eval = nn.SmoothL1Loss()
+        target_aux_enabled = float(target_aux_loss_weight) > 0.0
+        target_aux_criterion = None
+        if target_aux_enabled:
+            target_aux_criterion = nn.BCEWithLogitsLoss(
+                pos_weight=torch.tensor(
+                    float(target_aux_pos_weight), device=self.device
+                )
+            )
+        response_decomposition = str(response_decomposition or "none").lower()
+        additive_weights = (
+            drug_aux_loss_weight,
+            drug_correlation_loss_weight,
+            cell_aux_loss_weight,
+        )
+        if response_decomposition == "none" and any(
+            weight > 0.0 for weight in additive_weights
+        ):
+            raise ValueError(
+                "Auxiliary decomposition losses require "
+                "response_decomposition='dual_view_additive'."
+            )
+        if response_decomposition == "dual_view_additive" and bounded_output != "none":
+            raise ValueError(
+                f"response_decomposition='{response_decomposition}' "
+                "requires bounded_output='none'."
+            )
+        selection_state: dict = {}
+
         monitor_metric, monitor_mode, early_stopping, best_state = (
             self._build_checkpoint_policy(
                 checkpoint_metric=checkpoint_metric,
@@ -917,6 +1429,11 @@ class BaseTrainingStrategy(ABC):
             bounded_output_std_factor=bounded_output_std_factor,
             bounded_output_min_scale=bounded_output_min_scale,
         )
+        self._configure_additive_decomposition(
+            model=model,
+            train_loader=train_loader,
+            response_decomposition=response_decomposition,
+        )
 
         if use_ranking:
             logging.info(
@@ -937,6 +1454,9 @@ class BaseTrainingStrategy(ABC):
 
         swa_enabled = 0.0 < swa_start_pct < 1.0
         swa_start_epoch = int(n_epochs * swa_start_pct) if swa_enabled else n_epochs + 1
+        swa_checkpoint_path = str(Path(checkpoint_path).with_name(
+            f"{Path(checkpoint_path).stem}_swa{Path(checkpoint_path).suffix}"
+        ))
         swa_model: AveragedModel | None = None
         swa_scheduler: SWALR | None = None
         swa_n_averaged = 0
@@ -975,6 +1495,11 @@ class BaseTrainingStrategy(ABC):
             train_loss_total = 0.0
             huber_total = 0.0
             rank_total = 0.0
+            variance_total = 0.0
+            drug_aux_total = 0.0
+            drug_corr_total = 0.0
+            cell_aux_total = 0.0
+            target_aux_total = 0.0
             n_batches = 0
             train_preds_list: list[np.ndarray] = []
             train_targets_list: list[np.ndarray] = []
@@ -994,7 +1519,16 @@ class BaseTrainingStrategy(ABC):
 
                 optimizer.zero_grad(set_to_none=True)
                 with torch.amp.autocast(amp_device, enabled=amp_enabled):
-                    predictions = self._forward_batch(model, batch)
+                    if response_decomposition == "dual_view_additive" or target_aux_enabled:
+                        components = self._forward_batch(
+                            model,
+                            batch,
+                            return_components=True,
+                        )
+                        predictions = components["prediction"]
+                    else:
+                        components = {}
+                        predictions = self._forward_batch(model, batch)
                     huber_loss = self._compute_weighted_huber(
                         criterion_train,
                         predictions,
@@ -1010,7 +1544,98 @@ class BaseTrainingStrategy(ABC):
                             rank_group_ids,
                         )
 
-                    loss = huber_loss + (ranking_weight * rank_loss)
+                    variance_loss = torch.tensor(0.0, device=self.device)
+                    if variance_loss_weight > 0.0:
+                        variance_loss = prediction_variance_loss(
+                            targets,
+                            predictions,
+                            min_ratio=variance_loss_min_ratio,
+                        )
+
+                    drug_aux_loss = torch.tensor(0.0, device=self.device)
+                    if drug_aux_loss_weight > 0.0:
+                        drug_target = self._batch_optional_targets(
+                            batch,
+                            "drug_marginal_target",
+                        )
+                        if drug_target is None:
+                            raise ValueError(
+                                "Batch is missing drug_marginal_target for "
+                                f"{response_decomposition}."
+                            )
+                        drug_aux_loss = self._compute_weighted_huber(
+                            criterion_train,
+                            components["drug_effect"],
+                            drug_target,
+                            sample_weight,
+                        )
+
+                    drug_corr_loss = torch.tensor(0.0, device=self.device)
+                    if drug_correlation_loss_weight > 0.0:
+                        drug_target = self._batch_optional_targets(
+                            batch,
+                            "drug_marginal_target",
+                        )
+                        if drug_target is None:
+                            raise ValueError(
+                                "Batch is missing drug_marginal_target for "
+                                f"{response_decomposition}."
+                            )
+                        drug_corr_loss = pearson_correlation_loss(
+                            drug_target,
+                            components["drug_effect"],
+                        )
+
+                    cell_aux_loss = torch.tensor(0.0, device=self.device)
+                    if cell_aux_loss_weight > 0.0:
+                        cell_target = self._batch_optional_targets(
+                            batch,
+                            "cell_effect_target",
+                        )
+                        if cell_target is None:
+                            raise ValueError(
+                                "Batch is missing cell_effect_target for "
+                                f"{response_decomposition}."
+                            )
+                        cell_aux_loss = self._compute_weighted_huber(
+                            criterion_train,
+                            components["cell_effect"],
+                            cell_target,
+                            sample_weight,
+                        )
+
+                    target_aux_loss = torch.tensor(0.0, device=self.device)
+                    if target_aux_enabled:
+                        target_logits = components.get("target_logits")
+                        target_aux_features = batch.get("target_aux_features")
+                        if target_logits is None:
+                            raise ValueError(
+                                "target_aux_loss is enabled but the model did not "
+                                "return 'target_logits'. Check use_target_aux_loss "
+                                "and that the pathway/target npz exists."
+                            )
+                        if target_aux_features is None:
+                            raise ValueError(
+                                "target_aux_loss is enabled but the batch is missing "
+                                "'target_aux_features'. Check use_pathway_target_features."
+                            )
+                        target_aux_features = target_aux_features.to(
+                            device=target_logits.device,
+                            dtype=target_logits.dtype,
+                        )
+                        target_aux_loss = target_aux_criterion(
+                            target_logits, target_aux_features
+                        )
+
+                    loss = (
+                        huber_loss
+                        + (ranking_weight * rank_loss)
+                        + (variance_loss_weight * variance_loss)
+                        + (drug_aux_loss_weight * drug_aux_loss)
+                        + (drug_correlation_loss_weight * drug_corr_loss)
+                        + (cell_aux_loss_weight * cell_aux_loss)
+                        + (target_aux_loss_weight * target_aux_loss)
+                    )
 
                 self._optimizer_step(
                     loss=loss,
@@ -1023,6 +1648,11 @@ class BaseTrainingStrategy(ABC):
                 train_loss_total += float(loss.item())
                 huber_total += float(huber_loss.item())
                 rank_total += float(rank_loss.item())
+                variance_total += float(variance_loss.item())
+                drug_aux_total += float(drug_aux_loss.item())
+                drug_corr_total += float(drug_corr_loss.item())
+                cell_aux_total += float(cell_aux_loss.item())
+                target_aux_total += float(target_aux_loss.item())
                 n_batches += 1
                 train_preds_list.append(self._tensor_to_numpy(predictions))
                 train_targets_list.append(self._tensor_to_numpy(targets))
@@ -1030,6 +1660,11 @@ class BaseTrainingStrategy(ABC):
             train_loss = train_loss_total / max(1, n_batches)
             train_huber = huber_total / max(1, n_batches)
             train_rank = rank_total / max(1, n_batches)
+            train_variance = variance_total / max(1, n_batches)
+            train_drug_aux = drug_aux_total / max(1, n_batches)
+            train_drug_corr = drug_corr_total / max(1, n_batches)
+            train_cell_aux = cell_aux_total / max(1, n_batches)
+            train_target_aux = target_aux_total / max(1, n_batches)
 
             train_metrics, train_mse = self._compute_train_epoch_metrics(
                 train_preds_list=train_preds_list,
@@ -1069,6 +1704,18 @@ class BaseTrainingStrategy(ABC):
                 val_metrics["r2"],
                 val_metrics["pcc"],
             )
+            if response_decomposition == "dual_view_additive":
+                logging.info(
+                    "[Fold %d | Epoch %d/%d] Decomposition(%s) {DrugAux: %.4f, "
+                    "DrugCorr: %.4f, CellAux: %.4f}",
+                    fold_idx,
+                    epoch,
+                    n_epochs,
+                    response_decomposition,
+                    train_drug_aux,
+                    train_drug_corr,
+                    train_cell_aux,
+                )
 
             if comet_logger:
                 prefix = f"fold_{fold_idx}"
@@ -1086,6 +1733,14 @@ class BaseTrainingStrategy(ABC):
                 }
                 if use_ranking:
                     metrics_payload[f"{prefix}/train_rank"] = train_rank
+                if variance_loss_weight > 0.0:
+                    metrics_payload[f"{prefix}/train_variance_loss"] = train_variance
+                if response_decomposition == "dual_view_additive":
+                    metrics_payload[f"{prefix}/train_drug_aux"] = train_drug_aux
+                    metrics_payload[f"{prefix}/train_drug_corr"] = train_drug_corr
+                    metrics_payload[f"{prefix}/train_cell_aux"] = train_cell_aux
+                if target_aux_enabled:
+                    metrics_payload[f"{prefix}/train_target_aux"] = train_target_aux
                 comet_logger.log_metrics(metrics_payload, epoch=epoch)
 
             monitor_score, improved = self._update_best_checkpoint(
@@ -1102,6 +1757,15 @@ class BaseTrainingStrategy(ABC):
             if improved:
                 self._log_best_model_saved(monitor_metric, best_state)
 
+            self._update_selection_checkpoints(
+                val_metrics=val_metrics,
+                val_loss=float(val_loss),
+                epoch=epoch,
+                model=model,
+                checkpoint_path=checkpoint_path,
+                state=selection_state,
+            )
+
             if early_stopping(monitor_score, epoch):
                 self._log_early_stopping(epoch, early_stopping, monitor_metric)
                 break
@@ -1116,7 +1780,7 @@ class BaseTrainingStrategy(ABC):
             except Exception as exc:
                 logging.warning("SWA BN update failed (non-fatal): %s", exc)
 
-            model.load_state_dict(swa_model.module.state_dict())
+            swa_state = swa_model.module.state_dict()
             existing_ckpt: dict = {}
             if os.path.isfile(checkpoint_path):
                 try:
@@ -1124,11 +1788,17 @@ class BaseTrainingStrategy(ABC):
                         checkpoint_path, map_location="cpu", weights_only=True
                     )
                 except Exception as exc:
-                    logging.warning("Could not load existing checkpoint for SWA re-save: %s", exc)
-            existing_ckpt["model_state_dict"] = model.state_dict()
-            existing_ckpt["swa"] = True
-            torch.save(existing_ckpt, checkpoint_path)
-            logging.info("SWA-averaged weights saved to checkpoint: %s", checkpoint_path)
+                    logging.warning("Could not load existing checkpoint for SWA save: %s", exc)
+            self._save_swa_checkpoint(
+                model_state_dict=swa_state,
+                checkpoint_path=swa_checkpoint_path,
+                base_checkpoint=existing_ckpt,
+                swa_n_averaged=swa_n_averaged,
+            )
+            logging.info(
+                "SWA-averaged weights saved to separate checkpoint: %s",
+                swa_checkpoint_path,
+            )
         elif swa_enabled and swa_n_averaged == 0:
             logging.info(
                 "SWA was enabled but training ended before epoch %d; "
@@ -1136,4 +1806,9 @@ class BaseTrainingStrategy(ABC):
                 swa_start_epoch,
             )
 
-        return self._best_state_to_summary(monitor_metric, best_state)
+        summary = self._best_state_to_summary(monitor_metric, best_state)
+        summary["swa_checkpoint_path"] = (
+            swa_checkpoint_path if swa_enabled and swa_n_averaged > 0 else ""
+        )
+        summary["swa_n_averaged"] = int(swa_n_averaged)
+        return summary
