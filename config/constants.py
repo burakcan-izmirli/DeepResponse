@@ -47,6 +47,10 @@ RANKING_GROUP_MODES: Set[str] = {
     "cell",
     "drug",
 }
+RESPONSE_DECOMPOSITIONS: Set[str] = {
+    "none",
+    "dual_view_additive",
+}
 ALLOWED_CHECKPOINT_METRICS: Set[str] = {"auto", "val_loss", "val_r2"}
 
 DEFAULT_BOUNDED_OUTPUT_MODE: str = "train_stats_fixed"

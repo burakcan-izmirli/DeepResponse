@@ -14,6 +14,7 @@ class DefaultConfig:
     data_source: str = "depmap"
     evaluation_source: Optional[str] = None
     split_type: str = "random"
+    split_order: str = "shuffle"
     n_splits: int = 5
 
     trainable_encoder_layers: int = 12
@@ -25,6 +26,13 @@ class DefaultConfig:
     dropout: float = 0.15
     force_cell_blind: bool = False
     fusion_type: str = "film_bilinear"
+    drug_representation_mode: str = "selformer"
+    graph_encoder_type: str = "gine"
+    graph_hidden_dim: int = 256
+    graph_num_layers: int = 5
+    graph_dropout: float = 0.15
+    view_fusion: str = "concat"
+    view_dropout: float = 0.10
     modality_dropout_drug: float = 0.0
     modality_dropout_cell: float = 0.0
     modality_dropout_schedule: str = "warmup_decay"
@@ -42,6 +50,12 @@ class DefaultConfig:
     weight_decay: float = 1e-4
     patience: int = 20
     ranking_weight: float = 0.0
+    variance_loss_weight: float = 0.0
+    variance_loss_min_ratio: float = 0.80
+    response_decomposition: str = "none"
+    drug_aux_loss_weight: float = 0.0
+    drug_correlation_loss_weight: float = 0.0
+    cell_aux_loss_weight: float = 0.0
     checkpoint_metric: str = "val_loss"
     cache_datasets: bool = False
     hard_validation: bool = True
@@ -60,3 +74,9 @@ class DefaultConfig:
 
     warm_restarts_t0: int = 10
     warm_restarts_t_mult: int = 2
+
+    use_pathway_input: bool = False
+    pathway_projection_dim: int = 32
+    use_target_aux_loss: bool = False
+    target_aux_loss_weight: float = 0.0
+    target_aux_pos_weight: float = 5.0

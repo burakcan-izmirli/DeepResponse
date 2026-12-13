@@ -88,6 +88,13 @@ class StrategyResolver:
                 "modality_dropout_drug and modality_dropout_cell are 0.0 — "
                 "the schedule has no effect."
             )
+        if (
+            str(getattr(self, "response_decomposition", "none")) == "dual_view_additive"
+            and str(getattr(self, "bounded_output", "none")) != "none"
+        ):
+            raise ValueError(
+                "response_decomposition=dual_view_additive requires bounded_output=none."
+            )
 
     def get_split_strategy(self) -> dict:
         """Instantiate and return the dataset and training strategy pair."""
@@ -101,6 +108,11 @@ class StrategyResolver:
             ood_weighting=self.ood_weighting,
             residual_target=self.residual_target,
             omics_mask=getattr(self, "omics_mask", "1,1,1,1"),
+            split_order=str(getattr(self, "split_order", "shuffle")),
+            use_pathway_target_features=bool(
+                getattr(self, "use_pathway_input", False)
+            )
+            or bool(getattr(self, "use_target_aux_loss", False)),
         )
 
         if split_type == "random":

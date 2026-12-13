@@ -17,12 +17,7 @@ class DeepResponsePipeline:
         self.strategy_creator = StrategyResolver(args)
 
     def execute(self) -> None:
-        """
-        Execute the main DeepResponse pipeline.
-
-        Raises:
-            SystemExit: On any critical error during execution.
-        """
+        """Execute the main DeepResponse pipeline; exits on critical errors."""
         with execution_timer():
             logging.info("DeepResponse started.")
 
@@ -34,7 +29,14 @@ class DeepResponsePipeline:
                 set_seed,
             )
 
-            set_seed(self.args.random_state)
+            init_seed = getattr(self.args, "init_seed", None)
+            if init_seed is None:
+                init_seed = self.args.random_state
+            set_seed(int(init_seed))
+            logging.info(
+                "Seeds: partition_seed=%s init_seed=%s",
+                self.args.random_state, init_seed,
+            )
 
             strategies = self._initialize_strategies()
 
