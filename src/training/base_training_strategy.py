@@ -39,7 +39,6 @@ from config.constants import (
 )
 from config.defaults import DefaultConfig
 from src.evaluation import compute_metrics, evaluate_test_metrics
-from src.models import resolve_pathway_target_dims
 from utils.seed_setter import set_seed
 
 
@@ -137,31 +136,6 @@ def prediction_variance_loss(
     return (shortfall / target_std.clamp(min=eps)).pow(2)
 
 
-def pathway_target_model_kwargs(strategy_creator) -> dict:
-    """Resolve pathway-input / target-aux-loss model kwargs from config + npz."""
-    use_pathway_input = bool(getattr(strategy_creator, "use_pathway_input", False))
-    use_target_aux_loss = bool(
-        getattr(strategy_creator, "use_target_aux_loss", False)
-    )
-    if not use_pathway_input and not use_target_aux_loss:
-        return {
-            "use_pathway_input": False,
-            "use_target_aux_loss": False,
-        }
-    pathway_dim, target_dim = resolve_pathway_target_dims(
-        str(strategy_creator.data_source)
-    )
-    return {
-        "use_pathway_input": use_pathway_input and pathway_dim > 0,
-        "pathway_input_dim": pathway_dim,
-        "pathway_projection_dim": int(
-            getattr(strategy_creator, "pathway_projection_dim", 32)
-        ),
-        "use_target_aux_loss": use_target_aux_loss and target_dim > 0,
-        "target_aux_dim": target_dim,
-    }
-
-
 class EarlyStopping:
     """Early stopping with patience."""
 
@@ -218,7 +192,6 @@ class BaseTrainingStrategy(ABC):
         now = datetime.now()
         self._run_id = f"{now.strftime('%Y%m%d_%H%M%S')}_pid{os.getpid()}"
         self._log_run_id = f"{now.strftime('%Y-%m-%d_%H-%M-%S')}_pid{os.getpid()}"
-        self.prediction_manager = None
 
     @abstractmethod
     def train_and_evaluate_model(self, strategy_creator, dataset_input, comet_logger):
@@ -582,6 +555,7 @@ class BaseTrainingStrategy(ABC):
             return per_sample.mean()
 
         weights = sample_weight.reshape(-1).float()
+        weights = torch.nan_to_num(weights, nan=1.0, posinf=1.0, neginf=1.0).clamp(min=0.0)
         weights = weights / weights.mean().clamp(min=SAMPLE_WEIGHT_EPS)
         return (per_sample * weights).mean()
 
@@ -990,7 +964,7 @@ class BaseTrainingStrategy(ABC):
         comet_logger,
         score_selections: bool,
     ) -> dict:
-        """Score the best, selection and SWA checkpoints on the test fold and export repurposing predictions."""
+        """Score the best, selection and SWA checkpoints on the test fold."""
         collect_components = (
             str(getattr(strategy_creator, "response_decomposition", "none"))
             == "dual_view_additive"
@@ -1044,18 +1018,6 @@ class BaseTrainingStrategy(ABC):
                     test_metrics[f"swa_{key}"] = float(value)
             self._load_best_checkpoint(model, checkpoint_path)
 
-        try:
-            self.prediction_manager.log_predictions(
-                model=model,
-                fold_idx=fold_idx,
-                output_dir=fold_results_dir,
-            )
-        except Exception as exc:
-            logging.warning(
-                "Repurposing prediction export failed for fold %d (%s).",
-                fold_idx,
-                exc,
-            )
         return test_metrics
 
     @staticmethod
@@ -1101,13 +1063,7 @@ class BaseTrainingStrategy(ABC):
             components = self._forward_batch(model, batch, return_components=True)
             predictions = components["prediction"]
             outputs.append(self._tensor_to_numpy(predictions))
-            for key in (
-                "drug_effect",
-                "cell_effect",
-                "interaction",
-                "selformer_view_weight",
-                "graph_view_weight",
-            ):
+            for key in ("drug_effect", "cell_effect", "interaction"):
                 value = components.get(key)
                 if value is None:
                     continue
@@ -1248,14 +1204,24 @@ class BaseTrainingStrategy(ABC):
         *,
         model_state_dict: dict,
         checkpoint_path: str,
-        base_checkpoint: dict | None = None,
         swa_n_averaged: int = 0,
+        swa_start_epoch: int,
+        swa_last_epoch: int,
+        source_checkpoint_path: str = "",
     ) -> None:
-        """Save SWA weights without mutating the best-validation checkpoint."""
-        payload = dict(base_checkpoint or {})
-        payload["model_state_dict"] = model_state_dict
-        payload["swa"] = True
-        payload["swa_n_averaged"] = int(swa_n_averaged)
+        """Save SWA weights with metadata describing the averaged weights themselves."""
+        # The averaged weights were never validated, so copying the best-validation
+        # checkpoint's epoch and val_* fields here would misreport this checkpoint.
+        payload = {
+            "model_state_dict": model_state_dict,
+            "swa": True,
+            "swa_n_averaged": int(swa_n_averaged),
+            "swa_start_epoch": int(swa_start_epoch),
+            "swa_last_epoch": int(swa_last_epoch),
+            "epoch": int(swa_last_epoch),
+            "selection_rule": "stochastic weight averaging",
+            "source_checkpoint": str(source_checkpoint_path),
+        }
         torch.save(payload, checkpoint_path)
 
     @staticmethod
@@ -1276,19 +1242,35 @@ class BaseTrainingStrategy(ABC):
         return predictions
 
     @staticmethod
-    def _compute_cv_stats(all_fold_results: list[dict]) -> tuple[dict[str, float], dict[str, float]]:
-        """Compute per-metric mean and std across folds."""
+    def _compute_cv_stats(
+        all_fold_results: list[dict],
+    ) -> tuple[dict[str, float], dict[str, float], dict[str, int]]:
+        """Compute per-metric mean, std and contributing fold count across folds."""
         cv_mean: dict[str, float] = {}
         cv_std: dict[str, float] = {}
-        for key in all_fold_results[0]:
+        cv_n_folds: dict[str, int] = {}
+        fold_count = len(all_fold_results)
+        # A metric can be absent from some folds, for instance the swa_* keys when a fold
+        # stopped before averaging began; taking the keys from one fold would hide it.
+        keys = dict.fromkeys(key for result in all_fold_results for key in result)
+        for key in keys:
             values = [
                 float(result[key]) for result in all_fold_results
                 if isinstance(result.get(key), (int, float, np.generic))
+                and np.isfinite(float(result[key]))
             ]
-            if values:
-                cv_mean[key] = float(np.mean(values))
-                cv_std[key] = float(np.std(values))
-        return cv_mean, cv_std
+            if not values:
+                continue
+            cv_mean[key] = float(np.mean(values))
+            cv_std[key] = float(np.std(values))
+            cv_n_folds[key] = len(values)
+            if len(values) < fold_count:
+                logging.warning(
+                    "Metric '%s' averaged over %d of %d folds; the remaining folds did not "
+                    "report a finite value.",
+                    key, len(values), fold_count,
+                )
+        return cv_mean, cv_std, cv_n_folds
 
     def _save_artifacts(self, strategy_creator, all_fold_results: list[dict]):
         """Save results JSON."""
@@ -1297,7 +1279,7 @@ class BaseTrainingStrategy(ABC):
 
         log_dir = Path(DIR_LOGS)
         log_dir.mkdir(parents=True, exist_ok=True)
-        cv_mean, cv_std = self._compute_cv_stats(all_fold_results)
+        cv_mean, cv_std, cv_n_folds = self._compute_cv_stats(all_fold_results)
 
         payload = {
             "args": vars(strategy_creator.args),
@@ -1305,6 +1287,7 @@ class BaseTrainingStrategy(ABC):
             "fold_results": all_fold_results,
             "cv_mean": cv_mean,
             "cv_std": cv_std,
+            "cv_n_folds": cv_n_folds,
         }
         if len(all_fold_results) == 1:
             payload["test_metrics"] = all_fold_results[0]
@@ -1319,14 +1302,21 @@ class BaseTrainingStrategy(ABC):
         if not all_fold_results:
             return
 
-        cv_mean, cv_std = self._compute_cv_stats(all_fold_results)
+        cv_mean, cv_std, cv_n_folds = self._compute_cv_stats(all_fold_results)
         fold_count = len(all_fold_results)
         logging.info("%s", "=" * 60)
         logging.info("Cross-Validation Results Summary" if fold_count > 1 else "Single-Fold Results Summary")
         logging.info("%s", "=" * 60)
 
         for key in cv_mean:
-            logging.info("%s: %.4f ± %.4f", key, cv_mean[key], cv_std[key])
+            contributing = cv_n_folds.get(key, fold_count)
+            if contributing < fold_count:
+                logging.info(
+                    "%s: %.4f ± %.4f (%d/%d folds)",
+                    key, cv_mean[key], cv_std[key], contributing, fold_count,
+                )
+            else:
+                logging.info("%s: %.4f ± %.4f", key, cv_mean[key], cv_std[key])
             if comet_logger:
                 comet_logger.log_metrics({f"cv_mean_{key}": cv_mean[key], f"cv_std_{key}": cv_std[key]})
 
@@ -1460,6 +1450,7 @@ class BaseTrainingStrategy(ABC):
         swa_model: AveragedModel | None = None
         swa_scheduler: SWALR | None = None
         swa_n_averaged = 0
+        swa_last_epoch = 0
         if swa_enabled:
             swa_model = AveragedModel(model, device=self.device)
             swa_scheduler = SWALR(optimizer, swa_lr=swa_lr)
@@ -1680,6 +1671,7 @@ class BaseTrainingStrategy(ABC):
                         group["swa_lr"] = swa_lr
                 swa_scheduler.step()
                 swa_n_averaged += 1
+                swa_last_epoch = epoch
             else:
                 scheduler.step()
 
@@ -1781,19 +1773,13 @@ class BaseTrainingStrategy(ABC):
                 logging.warning("SWA BN update failed (non-fatal): %s", exc)
 
             swa_state = swa_model.module.state_dict()
-            existing_ckpt: dict = {}
-            if os.path.isfile(checkpoint_path):
-                try:
-                    existing_ckpt = torch.load(
-                        checkpoint_path, map_location="cpu", weights_only=True
-                    )
-                except Exception as exc:
-                    logging.warning("Could not load existing checkpoint for SWA save: %s", exc)
             self._save_swa_checkpoint(
                 model_state_dict=swa_state,
                 checkpoint_path=swa_checkpoint_path,
-                base_checkpoint=existing_ckpt,
                 swa_n_averaged=swa_n_averaged,
+                swa_start_epoch=swa_start_epoch,
+                swa_last_epoch=swa_last_epoch,
+                source_checkpoint_path=checkpoint_path,
             )
             logging.info(
                 "SWA-averaged weights saved to separate checkpoint: %s",

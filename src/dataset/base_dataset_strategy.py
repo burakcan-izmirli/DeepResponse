@@ -691,6 +691,13 @@ class BaseDatasetStrategy(ABC):
         if mean_weight <= 0:
             mean_weight = 1.0
         sample_weights = sample_weights / mean_weight
+        if not finite_mask.all():
+            logging.warning(
+                "%d of %d sample weights were invalid; using the neutral weight 1.0 for them.",
+                int((~finite_mask).sum()),
+                int(finite_mask.size),
+            )
+            sample_weights = np.where(finite_mask, sample_weights, 1.0)
         sample_weights = np.clip(sample_weights, clip_min, clip_max).astype(np.float32)
 
         logging.info(
