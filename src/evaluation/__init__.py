@@ -5,7 +5,6 @@ from src.evaluation.metrics import (
     compute_metrics,
     evaluate_test_metrics,
 )
-from src.evaluation.prediction_diagnostics import compute_prediction_diagnostics
 
 
 def visualize_results(*args, **kwargs):
@@ -17,7 +16,6 @@ def visualize_results(*args, **kwargs):
 __all__ = [
     "compute_grouped_correlation",
     "compute_metrics",
-    "compute_prediction_diagnostics",
     "evaluate_test_metrics",
     "visualize_results",
 ]

@@ -40,24 +40,6 @@ class StrategyResolver:
                 f"(not in args or DefaultConfig)"
             ) from None
 
-    def get_effective_learning_rate(self):
-        """Return learning rate string, showing the post-unfreeze rate if applicable."""
-        lr = self.learning_rate
-        if (
-            self.unfreeze_epoch >= 0
-            and self.unfreeze_layers > 0
-            and self.unfreeze_lr_factor not in (None, 1.0)
-        ):
-            return f"{lr} -> {lr * self.unfreeze_lr_factor}"
-        return lr
-
-    def should_use_ranking_regularization(self) -> bool:
-        """Return True if ranking regularization should be applied for this run."""
-        return (
-            self.split_type in {"cell_stratified", "drug_stratified", "drug_cell_stratified"}
-            and float(self.ranking_weight) > 0
-        )
-
     def get_comet_strategy(self):
         """Return a Comet ML experiment or None."""
         return create_comet_experiment(self.use_comet)
