@@ -1,0 +1,13 @@
+{
+  "compounds": [
+    {
+      "name": "Aspirin",
+      "smiles": "CC(=O)Oc1ccccc1C(=O)O"
+    },
+    {
+      "name": "Caffeine",
+      "smiles": "Cn1cnc2c1c(=O)n(C)c(=O)n2C"
+    }
+  ],
+  "cell_lines": ["MCF7", "HCT116", "HuH-7"]
+}

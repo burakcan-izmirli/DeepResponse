@@ -222,3 +222,53 @@ def create_model(
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     logging.info("Model created: %s total params, %s trainable", f"{total_params:,}", f"{trainable_params:,}")
     return model
+
+
+def model_kwargs_from_config(config, cell_input_shape: tuple) -> dict:
+    """Resolve create_model keyword arguments from a training configuration namespace."""
+    def get(name, default=None):
+        return getattr(config, name, default)
+
+    use_pathway_input = bool(get("use_pathway_input", False))
+    use_target_aux_loss = bool(get("use_target_aux_loss", False))
+    if use_pathway_input or use_target_aux_loss:
+        pathway_dim, target_dim = resolve_pathway_target_dims(str(get("data_source")))
+        pathway_kwargs = {
+            "use_pathway_input": use_pathway_input and pathway_dim > 0,
+            "pathway_input_dim": pathway_dim,
+            "pathway_projection_dim": int(get("pathway_projection_dim", 32)),
+            "use_target_aux_loss": use_target_aux_loss and target_dim > 0,
+            "target_aux_dim": target_dim,
+        }
+    else:
+        pathway_kwargs = {"use_pathway_input": False, "use_target_aux_loss": False}
+
+    return {
+        "cell_input_shape": cell_input_shape,
+        "hidden_dim": int(get("hidden_dim")),
+        "cell_embed_dim": int(get("cell_embed_dim")),
+        "trainable_layers": int(get("trainable_encoder_layers")),
+        "pooling": str(get("encoder_pooling")),
+        "latent_dim": int(get("latent_dim")),
+        "rank_dim": int(get("rank_dim")),
+        "dropout": float(get("dropout")),
+        "force_cell_blind": bool(get("force_cell_blind", False)),
+        "fusion_type": str(get("fusion_type")),
+        "drug_representation_mode": str(get("drug_representation_mode")),
+        "graph_encoder_type": str(get("graph_encoder_type")),
+        "graph_hidden_dim": int(get("graph_hidden_dim")),
+        "graph_num_layers": int(get("graph_num_layers")),
+        "graph_dropout": float(get("graph_dropout")),
+        "view_fusion": str(get("view_fusion")),
+        "view_dropout": float(get("view_dropout")),
+        "modality_dropout_drug": float(get("modality_dropout_drug", 0.0)),
+        "modality_dropout_cell": float(get("modality_dropout_cell", 0.0)),
+        "modality_dropout_schedule": str(get("modality_dropout_schedule", "warmup_decay")),
+        "modality_dropout_final_scale": float(get("modality_dropout_final_scale", 0.25)),
+        "bounded_output": str(get("bounded_output", "none")),
+        "output_center": float(get("bounded_output_center", 0.0)),
+        "output_scale": float(get("bounded_output_scale", 10.0)),
+        "output_tau": float(get("bounded_output_tau", 1.0)),
+        "response_decomposition": str(get("response_decomposition", "none")),
+        **pathway_kwargs,
+    }

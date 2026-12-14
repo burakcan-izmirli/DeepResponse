@@ -286,7 +286,6 @@ class DualViewGraphDrugEncoder(nn.Module):
         )
         self.output_norm = nn.LayerNorm(self.embed_dim)
         self._graph_cache: dict[str, Any] = {}
-        self._last_view_weights: torch.Tensor | None = None
 
     def _configure_trainable_layers(self, trainable_layers: int) -> None:
         """Delegate staged SELFormer unfreezing to the wrapped encoder."""
@@ -294,10 +293,6 @@ class DualViewGraphDrugEncoder(nn.Module):
 
     def _graphs_from_smiles(self, smiles_list: list[str]) -> list[Any]:
         return _graphs_from_smiles_cache(smiles_list, self._graph_cache)
-
-    def get_last_view_weights(self) -> torch.Tensor | None:
-        """Return fixed equal two-view weights from the most recent encoding."""
-        return self._last_view_weights
 
     def encode_smiles(self, smiles_list: list[str]) -> torch.Tensor:
         """Encode SMILES with both the SELFormer and the graph view."""
@@ -315,12 +310,6 @@ class DualViewGraphDrugEncoder(nn.Module):
             dim=1,
         )
         fused = self.concat_projection(view_tokens.flatten(start_dim=1))
-        self._last_view_weights = torch.full(
-            (len(smiles_list), 2, 1),
-            0.5,
-            device=fused.device,
-            dtype=fused.dtype,
-        )
         return self.output_norm(fused)
 
     @torch.no_grad()
@@ -357,32 +346,17 @@ class GraphOnlyDrugEncoder(nn.Module):
         )
         self.output_norm = nn.LayerNorm(self.embed_dim)
         self._graph_cache: dict[str, Any] = {}
-        self._last_view_weights: torch.Tensor | None = None
 
     def _configure_trainable_layers(self, trainable_layers: int) -> None:
         """Graph-only mode has no SELFormer layers to freeze or unfreeze."""
         return
-
-    def get_last_view_weights(self) -> torch.Tensor | None:
-        """Return synthetic two-view weights: 0 for SELFormer, 1 for graph."""
-        return self._last_view_weights
 
     def encode_smiles(self, smiles_list: list[str]) -> torch.Tensor:
         """Encode SMILES using only the graph encoder."""
         device = next(self.parameters()).device
         graphs = _graphs_from_smiles_cache(smiles_list, self._graph_cache)
         graph_batch = Batch.from_data_list(graphs).to(device)
-        graph_emb = self.output_norm(self.graph_encoder(graph_batch))
-        weights = torch.zeros(
-            len(smiles_list),
-            2,
-            1,
-            device=graph_emb.device,
-            dtype=graph_emb.dtype,
-        )
-        weights[:, 1, :] = 1.0
-        self._last_view_weights = weights.detach()
-        return graph_emb
+        return self.output_norm(self.graph_encoder(graph_batch))
 
     @torch.no_grad()
     def encode_batch(self, smiles_list: list[str], batch_size: int = 32) -> torch.Tensor:

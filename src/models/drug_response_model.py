@@ -218,24 +218,6 @@ class DrugResponseModel(nn.Module):
         dropped_cell = cell_emb * keep_cell * cell_scale
         return dropped_drug, dropped_cell
 
-    def _attach_view_components(
-        self,
-        components: dict[str, torch.Tensor],
-        reference: torch.Tensor,
-    ) -> None:
-        """Attach the latest drug-view weights when the encoder provides them."""
-        get_weights = getattr(self.drug_encoder, "get_last_view_weights", None)
-        if get_weights is None:
-            return
-        weights = get_weights()
-        if weights is None or weights.ndim != 3 or weights.shape[1] < 2:
-            return
-        weights = weights.to(device=reference.device, dtype=reference.dtype)
-        if weights.shape[0] != reference.shape[0]:
-            return
-        components["selformer_view_weight"] = weights[:, 0, :]
-        components["graph_view_weight"] = weights[:, 1, :]
-
     def _maybe_target_logits(
         self, structural_drug_emb: torch.Tensor
     ) -> torch.Tensor | None:
@@ -306,7 +288,6 @@ class DrugResponseModel(nn.Module):
             }
             if target_logits is not None:
                 components["target_logits"] = target_logits
-            self._attach_view_components(components, prediction)
             return components
         return prediction
 

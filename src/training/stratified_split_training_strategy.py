@@ -11,12 +11,8 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from src.models import create_model
-from src.repurposing.inference_engine import RepurposingInferenceEngine
-from src.training.base_training_strategy import (
-    BaseTrainingStrategy,
-    pathway_target_model_kwargs,
-)
+from src.models import create_model, model_kwargs_from_config
+from src.training.base_training_strategy import BaseTrainingStrategy
 
 
 class StratifiedSplitTrainingStrategy(BaseTrainingStrategy):
@@ -30,11 +26,6 @@ class StratifiedSplitTrainingStrategy(BaseTrainingStrategy):
     ) -> list[dict[str, float | str]]:
         """Train and evaluate model across stratified folds."""
         logging.info("Run isolation ID: %s", self._run_id)
-        self.prediction_manager = RepurposingInferenceEngine(
-            data_source=str(strategy_creator.data_source),
-            device=self.device,
-        )
-
         all_fold_results: list[dict[str, float | str]] = []
 
         model = None
@@ -53,35 +44,7 @@ class StratifiedSplitTrainingStrategy(BaseTrainingStrategy):
 
             if model is None:
                 model = create_model(
-                    cell_input_shape=cell_input_shape,
-                    hidden_dim=strategy_creator.hidden_dim,
-                    cell_embed_dim=strategy_creator.cell_embed_dim,
-                    trainable_layers=strategy_creator.trainable_encoder_layers,
-                    pooling=strategy_creator.encoder_pooling,
-                    latent_dim=strategy_creator.latent_dim,
-                    rank_dim=strategy_creator.rank_dim,
-                    dropout=strategy_creator.dropout,
-                    force_cell_blind=strategy_creator.force_cell_blind,
-                    fusion_type=strategy_creator.fusion_type,
-                    drug_representation_mode=strategy_creator.drug_representation_mode,
-                    graph_encoder_type=strategy_creator.graph_encoder_type,
-                    graph_hidden_dim=int(strategy_creator.graph_hidden_dim),
-                    graph_num_layers=int(strategy_creator.graph_num_layers),
-                    graph_dropout=float(strategy_creator.graph_dropout),
-                    view_fusion=strategy_creator.view_fusion,
-                    view_dropout=float(strategy_creator.view_dropout),
-                    modality_dropout_drug=strategy_creator.modality_dropout_drug,
-                    modality_dropout_cell=strategy_creator.modality_dropout_cell,
-                    modality_dropout_schedule=strategy_creator.modality_dropout_schedule,
-                    modality_dropout_final_scale=strategy_creator.modality_dropout_final_scale,
-                    bounded_output=strategy_creator.bounded_output,
-                    output_center=strategy_creator.bounded_output_center,
-                    output_scale=strategy_creator.bounded_output_scale,
-                    output_tau=strategy_creator.bounded_output_tau,
-                    response_decomposition=str(
-                        getattr(strategy_creator, "response_decomposition", "none")
-                    ),
-                    **pathway_target_model_kwargs(strategy_creator),
+                    **model_kwargs_from_config(strategy_creator, cell_input_shape),
                     device=self.device,
                 )
                 buf = io.BytesIO()
@@ -137,35 +100,7 @@ class StratifiedSplitTrainingStrategy(BaseTrainingStrategy):
 
         if model is None:
             model = create_model(
-                cell_input_shape=cell_input_shape,
-                hidden_dim=strategy_creator.hidden_dim,
-                cell_embed_dim=strategy_creator.cell_embed_dim,
-                trainable_layers=strategy_creator.trainable_encoder_layers,
-                pooling=strategy_creator.encoder_pooling,
-                latent_dim=strategy_creator.latent_dim,
-                rank_dim=strategy_creator.rank_dim,
-                dropout=strategy_creator.dropout,
-                force_cell_blind=strategy_creator.force_cell_blind,
-                fusion_type=strategy_creator.fusion_type,
-                drug_representation_mode=strategy_creator.drug_representation_mode,
-                graph_encoder_type=strategy_creator.graph_encoder_type,
-                graph_hidden_dim=int(strategy_creator.graph_hidden_dim),
-                graph_num_layers=int(strategy_creator.graph_num_layers),
-                graph_dropout=float(strategy_creator.graph_dropout),
-                view_fusion=strategy_creator.view_fusion,
-                view_dropout=float(strategy_creator.view_dropout),
-                modality_dropout_drug=strategy_creator.modality_dropout_drug,
-                modality_dropout_cell=strategy_creator.modality_dropout_cell,
-                modality_dropout_schedule=strategy_creator.modality_dropout_schedule,
-                modality_dropout_final_scale=strategy_creator.modality_dropout_final_scale,
-                bounded_output=strategy_creator.bounded_output,
-                output_center=strategy_creator.bounded_output_center,
-                output_scale=strategy_creator.bounded_output_scale,
-                output_tau=strategy_creator.bounded_output_tau,
-                response_decomposition=str(
-                    getattr(strategy_creator, "response_decomposition", "none")
-                ),
-                **pathway_target_model_kwargs(strategy_creator),
+                **model_kwargs_from_config(strategy_creator, cell_input_shape),
                 device=self.device,
             )
 
@@ -315,22 +250,6 @@ class StratifiedSplitTrainingStrategy(BaseTrainingStrategy):
         )
         model.load_state_dict(checkpoint["model_state_dict"])
         return checkpoint
-
-    @staticmethod
-    def _apply_residual_target_inverse(
-        predictions: np.ndarray,
-        fold_metadata: dict,
-    ) -> np.ndarray:
-        """Inverse-transform residual target predictions when configured."""
-        if not fold_metadata.get("residual_target"):
-            return predictions
-        target_mean = float(
-            fold_metadata.get(
-                "target_mean",
-                fold_metadata.get("fallback_global_mean", 0.0),
-            )
-        )
-        return predictions + target_mean
 
     @staticmethod
     def _flatten_targets(y_test_df) -> np.ndarray:
