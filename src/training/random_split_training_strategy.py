@@ -103,8 +103,13 @@ class RandomSplitTrainingStrategy(BaseTrainingStrategy):
             model = self._create_training_model(strategy_creator, cell_input_shape)
 
         train_loader = self._get_dataloader(train_data)
-        val_loader = self._get_dataloader(valid_data)
-        test_loader = self._get_dataloader(test_data)
+        val_loader = self._optional_dataloader(valid_data)
+        test_loader = self._optional_dataloader(test_data)
+        self._record_fold_context(
+            fold_metadata=fold_metadata,
+            fold_idx=fold_idx,
+            train_loader=train_loader,
+        )
 
         self._enable_cached_drug_embeddings(
             strategy_creator,
@@ -183,6 +188,9 @@ class RandomSplitTrainingStrategy(BaseTrainingStrategy):
         )
 
         self._load_best_checkpoint(model, checkpoint_path)
+        if test_loader is None:
+            return dict(train_summary)
+
         return self._evaluate_fold_checkpoints(
             strategy_creator=strategy_creator,
             model=model,
