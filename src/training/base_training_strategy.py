@@ -46,6 +46,9 @@ from src.models.pretrained_model import build_pretrained_model, save_pretrained_
 from src.models import create_model, model_kwargs_from_config
 from utils.seed_setter import set_seed
 
+BEST_VALIDATION_SELECTION = "best validation checkpoint"
+LAST_EPOCH_SELECTION = "last epoch"
+
 
 def _numpy_to_native(obj):
     """Convert numpy scalars to Python types for json.dump."""
@@ -198,6 +201,7 @@ class BaseTrainingStrategy(ABC):
         self._last_cell_input_shape: tuple = ()
         self._last_fold_metadata: dict = {}
         self._last_fold_idx: int = 1
+        self._last_train_samples: int = 0
         self._run_id = f"{now.strftime('%Y%m%d_%H%M%S')}_pid{os.getpid()}"
         self._log_run_id = f"{now.strftime('%Y-%m-%d_%H-%M-%S')}_pid{os.getpid()}"
 
@@ -1047,8 +1051,6 @@ class BaseTrainingStrategy(ABC):
         score_selections: bool,
     ) -> dict:
         """Score the best, selection and SWA checkpoints on the test fold."""
-        self._last_fold_metadata = dict(fold_metadata)
-        self._last_fold_idx = int(fold_idx)
         collect_components = (
             str(getattr(strategy_creator, "response_decomposition", "none"))
             == "dual_view_additive"
@@ -1193,8 +1195,8 @@ class BaseTrainingStrategy(ABC):
         strategy_creator,
         model: nn.Module,
         train_loader: DataLoader,
-        val_loader: DataLoader,
-        test_loader: DataLoader,
+        val_loader: DataLoader | None,
+        test_loader: DataLoader | None,
     ) -> None:
         """Pre-compute and cache drug embeddings when encoder is frozen."""
         drug_representation_mode = str(
@@ -1209,7 +1211,9 @@ class BaseTrainingStrategy(ABC):
         if int(strategy_creator.trainable_encoder_layers) != 0 or has_staged_unfreeze:
             return
 
-        loaders = [train_loader, val_loader, test_loader]
+        loaders = [
+            loader for loader in (train_loader, val_loader, test_loader) if loader is not None
+        ]
         smiles_set: set[str] = set()
         for loader in loaders:
             dataset = getattr(loader, "dataset", None)
@@ -1253,21 +1257,40 @@ class BaseTrainingStrategy(ABC):
             return data
         raise ValueError(f"Expected DataLoader, got {type(data)}")
 
+    @classmethod
+    def _optional_dataloader(cls, data) -> DataLoader | None:
+        """Validate a loader that is absent for the splits a training mode omits."""
+        return None if data is None else cls._get_dataloader(data)
+
     def _run_prefix(self, strategy_creator) -> str:
         """Prefix used for checkpoint directories."""
         parts = [strategy_creator.data_source]
         if strategy_creator.evaluation_source:
             parts.append(f"to_{strategy_creator.evaluation_source}")
         parts.extend([strategy_creator.split_type, f"stl{strategy_creator.trainable_encoder_layers}"])
+        parts.extend(self._training_mode_part(strategy_creator))
         parts.append(self._run_id)
         return "_".join(parts)
+
+    @staticmethod
+    def _training_mode_part(strategy_creator) -> list[str]:
+        """Name the training mode in output paths so non-standard runs stay apart."""
+        training_mode = str(getattr(strategy_creator, "training_mode", "standard"))
+        return [] if training_mode == "standard" else [training_mode]
+
+    @staticmethod
+    def _has_test_metrics(strategy_creator) -> bool:
+        """Return whether this run scored a test split at all."""
+        return str(getattr(strategy_creator, "training_mode", "standard")) == "standard"
 
     def _log_prefix(self, strategy_creator) -> str:
         """Prefix used for result artifacts (matches log filename format)."""
         parts = [strategy_creator.data_source]
         if strategy_creator.evaluation_source:
             parts.append(f"to_{strategy_creator.evaluation_source}")
-        parts.extend([strategy_creator.split_type, self._log_run_id])
+        parts.append(strategy_creator.split_type)
+        parts.extend(self._training_mode_part(strategy_creator))
+        parts.append(self._log_run_id)
         return "_".join(parts)
 
     def _get_run_dir(self, strategy_creator, create: bool = False) -> Path:
@@ -1283,6 +1306,26 @@ class BaseTrainingStrategy(ABC):
 
     def _get_fold_results_dir(self, strategy_creator, fold_idx: int) -> Path:
         return self._get_run_dir(strategy_creator, create=False) / "results" / str(fold_idx)
+
+    @staticmethod
+    def _save_last_epoch_checkpoint(
+        *,
+        model: nn.Module,
+        checkpoint_path: str,
+        epoch: int,
+    ) -> None:
+        """Save the final weights of a run that had no validation set to select on."""
+        torch.save(
+            {
+                "epoch": int(epoch),
+                "model_state_dict": model.state_dict(),
+                "selection_rule": LAST_EPOCH_SELECTION,
+            },
+            checkpoint_path,
+        )
+        logging.info(
+            "Saved the epoch %d weights as this run's result: %s", epoch, checkpoint_path
+        )
 
     @staticmethod
     def _save_swa_checkpoint(
@@ -1307,8 +1350,20 @@ class BaseTrainingStrategy(ABC):
         }
         torch.save(payload, checkpoint_path)
 
+    def _record_fold_context(
+        self,
+        *,
+        fold_metadata: dict,
+        fold_idx: int,
+        train_loader: DataLoader,
+    ) -> None:
+        """Record what --export_model needs about the fold, independently of any evaluation."""
+        self._last_fold_metadata = dict(fold_metadata)
+        self._last_fold_idx = int(fold_idx)
+        self._last_train_samples = int(len(train_loader.dataset))
+
     def _export_model(self, strategy_creator) -> None:
-        """Write the trained run's best checkpoint as a pretrained model directory."""
+        """Write the checkpoint this run selected as a pretrained model directory."""
         output_dir = getattr(strategy_creator, "export_model", None)
         if not output_dir:
             return
@@ -1319,6 +1374,7 @@ class BaseTrainingStrategy(ABC):
                 "(--n_splits 1)."
             )
 
+        training_mode = str(getattr(strategy_creator, "training_mode", "standard"))
         dataset_strategy = strategy_creator.dataset_strategy
         stats = getattr(dataset_strategy, "cell_feature_stats", None)
         if stats is None:
@@ -1355,6 +1411,14 @@ class BaseTrainingStrategy(ABC):
                 "run_id": self._run_id,
                 "data_source": str(strategy_creator.data_source),
                 "split_type": str(strategy_creator.split_type),
+                "training_mode": training_mode,
+                "model_selection": (
+                    LAST_EPOCH_SELECTION
+                    if training_mode == "full"
+                    else BEST_VALIDATION_SELECTION
+                ),
+                "train_samples": int(self._last_train_samples),
+                "epochs": int(strategy_creator.epochs),
                 "partition_seed": int(strategy_creator.random_state),
                 "fold": int(self._last_fold_idx),
                 "source_checkpoint": str(checkpoint_path),
@@ -1430,7 +1494,7 @@ class BaseTrainingStrategy(ABC):
             "cv_std": cv_std,
             "cv_n_folds": cv_n_folds,
         }
-        if len(all_fold_results) == 1:
+        if len(all_fold_results) == 1 and self._has_test_metrics(strategy_creator):
             payload["test_metrics"] = all_fold_results[0]
 
         results_path = log_dir / f"{self._log_prefix(strategy_creator)}_results.json"
@@ -1466,7 +1530,7 @@ class BaseTrainingStrategy(ABC):
         *,
         model: nn.Module,
         train_loader: DataLoader,
-        val_loader: DataLoader,
+        val_loader: DataLoader | None,
         optimizer: optim.Optimizer,
         scheduler,
         n_epochs: int,
@@ -1501,7 +1565,8 @@ class BaseTrainingStrategy(ABC):
         target_aux_loss_weight: float = 0.0,
         target_aux_pos_weight: float = 5.0,
     ) -> dict[str, float | str]:
-        """Shared training loop used by all training strategies."""
+        """Shared training loop used by all training strategies, with or without validation."""
+        validate = val_loader is not None
         criterion_train = nn.SmoothL1Loss(reduction="none")
         criterion_eval = nn.SmoothL1Loss()
         target_aux_enabled = float(target_aux_loss_weight) > 0.0
@@ -1543,11 +1608,17 @@ class BaseTrainingStrategy(ABC):
             split_type=split_type,
             ranking_group_mode=ranking_group_mode,
         )
-        logging.info(
-            "Checkpoint/Early-stop policy: monitor=%s mode=%s",
-            monitor_metric,
-            monitor_mode,
-        )
+        if validate:
+            logging.info(
+                "Checkpoint/Early-stop policy: monitor=%s mode=%s",
+                monitor_metric,
+                monitor_mode,
+            )
+        else:
+            logging.info(
+                "No validation set: training runs the full %d epochs and the last epoch is kept.",
+                n_epochs,
+            )
 
         self._configure_bounded_output(
             model=model,
@@ -1584,7 +1655,7 @@ class BaseTrainingStrategy(ABC):
         scaler = torch.amp.GradScaler(amp_device, enabled=amp_enabled)
 
         swa_enabled = 0.0 < swa_start_pct < 1.0
-        swa_start_epoch = int(n_epochs * swa_start_pct) if swa_enabled else n_epochs + 1
+        swa_start_epoch = max(1, int(n_epochs * swa_start_pct)) if swa_enabled else n_epochs + 1
         swa_checkpoint_path = str(Path(checkpoint_path).with_name(
             f"{Path(checkpoint_path).stem}_swa{Path(checkpoint_path).suffix}"
         ))
@@ -1592,6 +1663,7 @@ class BaseTrainingStrategy(ABC):
         swa_scheduler: SWALR | None = None
         swa_n_averaged = 0
         swa_last_epoch = 0
+        last_epoch = 0
         if swa_enabled:
             swa_model = AveragedModel(model, device=self.device)
             swa_scheduler = SWALR(optimizer, swa_lr=swa_lr)
@@ -1804,7 +1876,11 @@ class BaseTrainingStrategy(ABC):
                 train_targets_list=train_targets_list,
             )
 
-            val_loss, val_metrics = self._evaluate(model, val_loader, criterion_eval)
+            val_loss, val_metrics = (
+                self._evaluate(model, val_loader, criterion_eval)
+                if validate
+                else (float("nan"), {})
+            )
 
             if swa_enabled and epoch >= swa_start_epoch:
                 swa_model.update_parameters(model)
@@ -1820,24 +1896,39 @@ class BaseTrainingStrategy(ABC):
             elapsed = time.time() - start_time
             current_lr = max(group.get("lr", 0.0) for group in optimizer.param_groups)
             val_mse = float(val_metrics.get("mse", float("nan")))
-            logging.info(
-                "[Fold %d | Epoch %d/%d] Time: %.1fs | LR: %.2e | "
-                "Train {Loss: %.4f, MSE: %.4f, R2: %.4f, PCC: %.4f} | "
-                "Val {Loss: %.4f, MSE: %.4f, R2: %.4f, PCC: %.4f}",
-                fold_idx,
-                epoch,
-                n_epochs,
-                elapsed,
-                current_lr,
-                train_loss,
-                train_mse,
-                train_metrics["r2"],
-                train_metrics["pcc"],
-                val_loss,
-                val_mse,
-                val_metrics["r2"],
-                val_metrics["pcc"],
-            )
+            if validate:
+                logging.info(
+                    "[Fold %d | Epoch %d/%d] Time: %.1fs | LR: %.2e | "
+                    "Train {Loss: %.4f, MSE: %.4f, R2: %.4f, PCC: %.4f} | "
+                    "Val {Loss: %.4f, MSE: %.4f, R2: %.4f, PCC: %.4f}",
+                    fold_idx,
+                    epoch,
+                    n_epochs,
+                    elapsed,
+                    current_lr,
+                    train_loss,
+                    train_mse,
+                    train_metrics["r2"],
+                    train_metrics["pcc"],
+                    val_loss,
+                    val_mse,
+                    val_metrics["r2"],
+                    val_metrics["pcc"],
+                )
+            else:
+                logging.info(
+                    "[Fold %d | Epoch %d/%d] Time: %.1fs | LR: %.2e | "
+                    "Train {Loss: %.4f, MSE: %.4f, R2: %.4f, PCC: %.4f}",
+                    fold_idx,
+                    epoch,
+                    n_epochs,
+                    elapsed,
+                    current_lr,
+                    train_loss,
+                    train_mse,
+                    train_metrics["r2"],
+                    train_metrics["pcc"],
+                )
             if response_decomposition == "dual_view_additive":
                 logging.info(
                     "[Fold %d | Epoch %d/%d] Decomposition(%s) {DrugAux: %.4f, "
@@ -1859,12 +1950,15 @@ class BaseTrainingStrategy(ABC):
                     f"{prefix}/train_huber": train_huber,
                     f"{prefix}/train_r2": train_metrics["r2"],
                     f"{prefix}/train_pcc": train_metrics["pcc"],
-                    f"{prefix}/val_loss": val_loss,
-                    f"{prefix}/val_mse": val_mse,
-                    f"{prefix}/val_r2": val_metrics["r2"],
-                    f"{prefix}/val_pcc": val_metrics["pcc"],
                     f"{prefix}/lr": current_lr,
                 }
+                if validate:
+                    metrics_payload.update({
+                        f"{prefix}/val_loss": val_loss,
+                        f"{prefix}/val_mse": val_mse,
+                        f"{prefix}/val_r2": val_metrics["r2"],
+                        f"{prefix}/val_pcc": val_metrics["pcc"],
+                    })
                 if use_ranking:
                     metrics_payload[f"{prefix}/train_rank"] = train_rank
                 if variance_loss_weight > 0.0:
@@ -1876,6 +1970,10 @@ class BaseTrainingStrategy(ABC):
                 if target_aux_enabled:
                     metrics_payload[f"{prefix}/train_target_aux"] = train_target_aux
                 comet_logger.log_metrics(metrics_payload, epoch=epoch)
+
+            if not validate:
+                last_epoch = epoch
+                continue
 
             monitor_score, improved = self._update_best_checkpoint(
                 monitor_metric=monitor_metric,
@@ -1903,6 +2001,13 @@ class BaseTrainingStrategy(ABC):
             if early_stopping(monitor_score, epoch):
                 self._log_early_stopping(epoch, early_stopping, monitor_metric)
                 break
+
+        if not validate:
+            self._save_last_epoch_checkpoint(
+                model=model,
+                checkpoint_path=checkpoint_path,
+                epoch=last_epoch,
+            )
 
         if swa_enabled and swa_model is not None and swa_n_averaged > 0:
             logging.info(
@@ -1934,7 +2039,11 @@ class BaseTrainingStrategy(ABC):
                 swa_start_epoch,
             )
 
-        summary = self._best_state_to_summary(monitor_metric, best_state)
+        summary: dict[str, float | str] = (
+            self._best_state_to_summary(monitor_metric, best_state)
+            if validate
+            else {"final_epoch": int(last_epoch), "model_selection": LAST_EPOCH_SELECTION}
+        )
         summary["swa_checkpoint_path"] = (
             swa_checkpoint_path if swa_enabled and swa_n_averaged > 0 else ""
         )

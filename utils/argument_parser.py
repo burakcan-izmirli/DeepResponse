@@ -22,6 +22,7 @@ from config.constants import (
     RANKING_GROUP_MODES,
     RESPONSE_DECOMPOSITIONS,
     SPLIT_TYPES,
+    TRAINING_MODES,
     VIEW_FUSION_TYPES,
 )
 
@@ -90,6 +91,16 @@ def argument_parser() -> argparse.Namespace:
         default=defaults.n_splits,
         type=int,
         help="Number of folds used for split configuration (>= 1).",
+    )
+    dataset_group.add_argument(
+        "--training_mode",
+        default=defaults.training_mode,
+        type=str,
+        choices=sorted(TRAINING_MODES),
+        help="standard: train, validate and test with the chosen split; validation: ~90%% train "
+             "and ~10%% validation of the same split, no test set, best validation checkpoint; "
+             "full: every eligible sample trains for --epochs with no validation or test set and "
+             "the last epoch as the result (both non-standard modes need --n_splits 1)",
     )
 
     training_group.add_argument(
@@ -384,9 +395,11 @@ def argument_parser() -> argparse.Namespace:
 
     advanced_group.add_argument(
         "--swa_start_pct",
-        default=defaults.swa_start_pct,
+        default=argparse.SUPPRESS,
         type=float,
-        help="Fraction of total epochs after which SWA averaging begins (0.0–1.0, 0 to disable)",
+        help="Fraction of total epochs after which SWA averaging begins; 0 switches it off and 1 "
+             "leaves no epoch to average, so it is off there too "
+             f"(default: {defaults.swa_start_pct}, or 0 with --training_mode full)",
     )
     advanced_group.add_argument(
         "--swa_lr",
@@ -484,8 +497,40 @@ def argument_parser() -> argparse.Namespace:
     return args
 
 
+def _resolve_training_mode_defaults(args: argparse.Namespace, defaults: DefaultConfig) -> None:
+    """Fill in the options that were not given and whose default depends on the training mode."""
+    if not hasattr(args, "swa_start_pct"):
+        args.swa_start_pct = 0.0 if args.training_mode == "full" else defaults.swa_start_pct
+        if args.training_mode == "full":
+            logging.info("Training mode 'full' has no validation set: SWA averaging is off.")
+
+
+def _validate_training_mode(parser: ArgumentParser, args: argparse.Namespace) -> None:
+    """Reject training mode combinations that have no meaning."""
+    if args.training_mode == "standard":
+        return
+    if args.n_splits > 1:
+        parser.error(
+            f"--training_mode {args.training_mode} trains one model on a single split, but "
+            f"--n_splits is {args.n_splits}; use --n_splits 1."
+        )
+    if args.split_type == "cross_domain":
+        parser.error(
+            f"--training_mode {args.training_mode} drops the held-out test set, which is the "
+            "only thing a cross_domain run evaluates; use --split_type with an in-domain split."
+        )
+    if args.training_mode == "full" and 0.0 < args.swa_start_pct < 1.0:
+        logging.warning(
+            "--training_mode full has no validation set, so the SWA checkpoint requested by "
+            "--swa_start_pct %.2f is written beside the last epoch but never selected or exported.",
+            args.swa_start_pct,
+        )
+
+
 def _validate_parsed_args(parser: ArgumentParser, args: argparse.Namespace) -> None:
     defaults = DefaultConfig()
+    _resolve_training_mode_defaults(args, defaults)
+    _validate_training_mode(parser, args)
 
     if args.learning_rate <= 0:
         parser.error(f"learning_rate must be positive, got: {args.learning_rate}")
@@ -586,6 +631,11 @@ def _validate_parsed_args(parser: ArgumentParser, args: argparse.Namespace) -> N
 
     if not (0.0 <= args.swa_start_pct <= 1.0):
         parser.error(f"swa_start_pct must be in [0.0, 1.0], got: {args.swa_start_pct}")
+    if args.swa_start_pct == 1.0:
+        logging.warning(
+            "swa_start_pct=1.0 would start SWA averaging after the last epoch, so no weights are "
+            "averaged and SWA is off."
+        )
     if args.swa_lr <= 0:
         parser.error(f"swa_lr must be positive, got: {args.swa_lr}")
 

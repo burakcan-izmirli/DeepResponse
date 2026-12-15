@@ -15,6 +15,7 @@ from torch.utils.data import DataLoader, Dataset, default_collate
 from config.constants import (
     DEFAULT_NUM_WORKERS,
     PATHWAY_TARGET_FEATURES_FILENAME,
+    TRAINING_MODES,
     VALIDATION_SPLIT_RATIO,
 )
 from dataset_creator.common.common_dataset_creator import BaseDatasetCreator
@@ -302,10 +303,17 @@ class BaseDatasetStrategy(ABC):
         omics_mask: str = "1,1,1,1",
         use_pathway_target_features: bool = False,
         split_order: str = "shuffle",
+        training_mode: str = "standard",
         cell_features_override: Optional[Dict[str, np.ndarray]] = None,
         cell_feature_stats: Optional[Tuple[np.ndarray, np.ndarray]] = None,
     ):
         """Initialize base dataset strategy state."""
+        training_mode = str(training_mode or "standard").lower()
+        if training_mode not in TRAINING_MODES:
+            raise ValueError(
+                f"training_mode must be one of {sorted(TRAINING_MODES)}, got: {training_mode!r}"
+            )
+        self.training_mode = training_mode
         self.data_path = data_path
         self.evaluation_data_path = evaluation_data_path
         self.n_splits = max(1, int(n_splits))
@@ -329,6 +337,55 @@ class BaseDatasetStrategy(ABC):
         self.cell_features_override = cell_features_override
         self._external_cell_feature_stats = cell_feature_stats
         self.cell_feature_stats: Optional[Tuple[np.ndarray, np.ndarray]] = None
+
+    @property
+    def has_validation_split(self) -> bool:
+        """Return whether this training mode holds out a validation set."""
+        return self.training_mode != "full"
+
+    @property
+    def has_test_split(self) -> bool:
+        """Return whether this training mode holds out a test set."""
+        return self.training_mode == "standard"
+
+    def _drop_last_training_batch(
+        self, n_samples: int, batch_size: int, is_training: bool
+    ) -> bool:
+        """Decide whether a partial training batch is dropped, keeping every sample in full mode."""
+        if not is_training or n_samples <= batch_size:
+            return False
+        if self.training_mode != "full":
+            return True
+        remainder = n_samples % batch_size
+        if remainder == 1:
+            logging.warning(
+                "Full training mode drops 1 of %d samples per epoch: a final batch of one row "
+                "cannot pass the cell encoder's batch normalization. Change --batch_size to keep "
+                "it.",
+                n_samples,
+            )
+            return True
+        return False
+
+    def _empty_like(self, frame: pd.DataFrame) -> pd.DataFrame:
+        """Return a zero-row frame with the same columns, standing in for an omitted split."""
+        return frame.iloc[:0].copy()
+
+    def _full_training_split(self, dataset_df: pd.DataFrame) -> Tuple[pd.DataFrame, ...]:
+        """Return every eligible row as the training split, without validation or test data."""
+        dataset_df = self._with_drug_identity(dataset_df)
+        x_train = self._select_model_inputs(dataset_df)
+        y_train = dataset_df[["pic50"]]
+        logging.info(
+            "Full training mode: %d samples, %d drug identities, %d cell lines, no held-out data.",
+            len(x_train),
+            int(dataset_df["drug_identity"].nunique()),
+            int(dataset_df["cell_line_name"].nunique()),
+        )
+        self._validate_r2_prerequisites(y_train, None, None)
+        x_empty = self._empty_like(x_train)
+        y_empty = self._empty_like(y_train)
+        return x_train, x_empty, x_empty.copy(), y_train, y_empty, y_empty.copy()
 
     def _select_model_inputs(self, dataset_df: pd.DataFrame) -> pd.DataFrame:
         """Select model input columns for DataLoader construction."""
@@ -1009,13 +1066,15 @@ class BaseDatasetStrategy(ABC):
     def _validate_r2_prerequisites(
         self,
         y_train: pd.DataFrame,
-        y_val: pd.DataFrame,
-        y_test: pd.DataFrame,
+        y_val: Optional[pd.DataFrame],
+        y_test: Optional[pd.DataFrame],
     ) -> None:
-        """Validate target distributions for R2 computation."""
+        """Validate target distributions for R2 computation, skipping splits the mode omits."""
         datasets = [("Training", y_train), ("Validation", y_val), ("Test", y_test)]
 
         for name, y_data in datasets:
+            if y_data is None:
+                continue
             y_values = y_data["pic50"].values
 
             if len(y_values) < 2:
@@ -1407,7 +1466,7 @@ class BaseDatasetStrategy(ABC):
             num_workers=num_workers,
             collate_fn=collate_fn,
             pin_memory=torch.cuda.is_available(),
-            drop_last=is_training and len(dataset) > batch_size,
+            drop_last=self._drop_last_training_batch(len(dataset), batch_size, is_training),
         )
 
         if not is_training and "cell_line_name" in x_data_filtered.columns:
@@ -1457,11 +1516,11 @@ class BaseDatasetStrategy(ABC):
     ) -> Tuple[
         Tuple[Tuple[()], Tuple[int, ...]],
         DataLoader,
-        DataLoader,
-        DataLoader,
+        Optional[DataLoader],
+        Optional[DataLoader],
         pd.DataFrame,
     ]:
-        """Create train/validation/test dataloaders in parallel."""
+        """Create train/validation/test dataloaders in parallel, skipping the omitted splits."""
         val_cell_features = (
             train_cell_features if val_cell_features is None else val_cell_features
         )
@@ -1484,32 +1543,45 @@ class BaseDatasetStrategy(ABC):
                 group_ids=train_group_ids,
                 auxiliary_targets=train_auxiliary_targets,
             )
-            future_val = executor.submit(
-                self.create_data_loader,
-                x_val,
-                y_val,
-                batch_size,
-                val_cell_features,
-                val_drug_smiles,
-                is_training=False,
-                group_ids=val_group_ids,
+            future_val = (
+                executor.submit(
+                    self.create_data_loader,
+                    x_val,
+                    y_val,
+                    batch_size,
+                    val_cell_features,
+                    val_drug_smiles,
+                    is_training=False,
+                    group_ids=val_group_ids,
+                )
+                if self.has_validation_split
+                else None
             )
-            future_test = executor.submit(
-                self.create_data_loader,
-                x_test,
-                y_test,
-                batch_size,
-                eval_cell_features,
-                eval_drug_smiles,
-                is_training=False,
-                group_ids=test_group_ids,
-                return_filtered_data=True,
-                original_y_data_df=y_test_actual,
+            future_test = (
+                executor.submit(
+                    self.create_data_loader,
+                    x_test,
+                    y_test,
+                    batch_size,
+                    eval_cell_features,
+                    eval_drug_smiles,
+                    is_training=False,
+                    group_ids=test_group_ids,
+                    return_filtered_data=True,
+                    original_y_data_df=y_test_actual,
+                )
+                if self.has_test_split
+                else None
             )
 
             drug_shape, cell_shape, train_dataset = future_train.result()
-            _, _, valid_dataset = future_val.result()
-            _, _, test_dataset, x_test_filtered, y_test_filtered = future_test.result()
+            valid_dataset = None if future_val is None else future_val.result()[2]
+            if future_test is None:
+                test_dataset = None
+                x_test_filtered = self._empty_like(x_test)
+                y_test_filtered = self._empty_like(y_test_actual)
+            else:
+                _, _, test_dataset, x_test_filtered, y_test_filtered = future_test.result()
 
         test_metadata = x_test_filtered.copy()
         if "smiles" not in test_metadata.columns:

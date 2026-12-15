@@ -16,6 +16,7 @@ class DefaultConfig:
     split_type: str = "random"
     split_order: str = "shuffle"
     n_splits: int = 5
+    training_mode: str = "standard"
 
     trainable_encoder_layers: int = 12
     encoder_pooling: str = "mean"

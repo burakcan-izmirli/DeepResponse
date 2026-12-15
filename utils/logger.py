@@ -33,10 +33,15 @@ def setup_logging(args: Namespace) -> None:
     split_type = getattr(args, "split_type", "unknown")
     evaluation_source = getattr(args, "evaluation_source", None)
 
+    training_mode = str(getattr(args, "training_mode", "standard"))
+
     log_parts = [data_source]
     if evaluation_source:
         log_parts.append(f"to_{evaluation_source}")
-    log_parts.extend([split_type, run_id])
+    log_parts.append(split_type)
+    if training_mode != "standard":
+        log_parts.append(training_mode)
+    log_parts.append(run_id)
     log_path = log_dir / f"{'_'.join(map(str, log_parts))}.log"
 
     console_handler = logging.StreamHandler(sys.stdout)
@@ -107,6 +112,7 @@ def log_configuration(args: Namespace) -> None:
             )
             or "None",
             "split_type": getattr(args, "split_type", defaults.split_type),
+            "training_mode": getattr(args, "training_mode", defaults.training_mode),
             "omics_mask": getattr(args, "omics_mask", defaults.omics_mask),
         },
         "Training": {
