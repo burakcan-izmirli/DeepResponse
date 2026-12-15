@@ -54,6 +54,7 @@ RESPONSE_DECOMPOSITIONS: Set[str] = {
 }
 ALLOWED_CHECKPOINT_METRICS: Set[str] = {"auto", "val_loss", "val_r2"}
 FINETUNE_SCOPES: Set[str] = {"head", "cell_head", "full"}
+TRAINING_MODES: Set[str] = {"standard", "validation", "full"}
 
 DEFAULT_BOUNDED_OUTPUT_MODE: str = "train_stats_fixed"
 DEFAULT_BOUNDED_OUTPUT_CENTER: float = 0.0
