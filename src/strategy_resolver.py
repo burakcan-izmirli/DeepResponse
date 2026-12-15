@@ -203,6 +203,7 @@ class StrategyResolver:
             residual_target=self.residual_target,
             omics_mask=getattr(self, "omics_mask", "1,1,1,1"),
             split_order=str(getattr(self, "split_order", "shuffle")),
+            training_mode=str(getattr(self, "training_mode", "standard")),
             use_pathway_target_features=bool(
                 getattr(self, "use_pathway_input", False)
             )

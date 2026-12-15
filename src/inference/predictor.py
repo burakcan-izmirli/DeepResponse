@@ -88,6 +88,7 @@ def statistics_cache_key(config: SimpleNamespace, strategy) -> dict:
         "data_source": str(config.data_source),
         "split_type": str(config.split_type),
         "split_order": str(strategy.split_order),
+        "training_mode": str(strategy.training_mode),
         "partition_seed": int(config.random_state),
         "n_splits": int(strategy.n_splits),
         "hard_validation": bool(strategy.hard_validation),
