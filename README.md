@@ -139,7 +139,7 @@ normalization cannot process.
 ```bash
 # 90/10 with drug-stratified validation, best validation checkpoint exported
 python deep_response.py --data_source depmap --split_type drug_stratified --n_splits 1 \
-  --training_mode validation --export_model pretrained_models/deep_response
+  --training_mode validation --export_model pretrained_models/validation_model
 
 # Every eligible sample, a fixed 15 epochs, last epoch exported
 python deep_response.py --data_source depmap --split_type drug_stratified --n_splits 1 \
@@ -224,6 +224,8 @@ python deep_response.py --data_source depmap --split_type random --n_splits 1 \
   --export_model pretrained_models/deep_response
 ```
 
+Choose a new or empty output directory for each export. Existing model directories and symbolic links are rejected.
+
 Export writes the checkpoint the run selected — the best validation checkpoint, or the last epoch
 under `--training_mode full` — and records the training mode, the number of training samples, the
 seed, the epoch count and the selection rule in the model's provenance. It requires `--n_splits 1`;
@@ -259,7 +261,7 @@ python inference.py --model pretrained_models/deep_response \
 
 Instead of a pretrained model, the fold checkpoints of a training run can be used directly. Such a
 run reads the omics of its own data source and its per-fold statistics are reconstructed from the
-training arguments, which works for the `drug_stratified`, `cell_stratified` and
+training arguments, which works for the `random`, `drug_stratified`, `cell_stratified` and
 `drug_cell_stratified` splits:
 
 ```bash
@@ -362,6 +364,9 @@ my_data/
 ├── copy_number_variation.csv
 └── methylation.csv
 ```
+
+Each drug name must identify one valid molecular structure. Gene columns must have unique headers.
+When inference uses both NPZ and CSV files, finite CSV measurements override the corresponding NPZ values.
 
 Only `drug_response_features.csv` and the CSVs of the channels that `--omics_mask` activates are
 required; a channel that is switched off is never read, even if its file exists. Alternatively, the
