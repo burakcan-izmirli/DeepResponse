@@ -88,7 +88,8 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument(
         "--omics-dir",
         default=None,
-        help="Directory of per-channel omics CSVs (gene_expression.csv, crispr.csv, "
+        help="With --model, finite CSV values override matching NPZ entries. "
+             "Directory of per-channel omics CSVs (gene_expression.csv, crispr.csv, "
              "copy_number_variation.csv, methylation.csv), one row per cell line and one column "
              "per gene.",
     )
@@ -181,8 +182,14 @@ def main() -> None:
 
     if bool(args.model) == bool(args.run_dir):
         raise SystemExit("Give either --model (a pretrained model) or --run-dir, not both.")
-    if args.omics_mask and not args.model:
-        raise SystemExit("--omics-mask applies to --model; a run's checkpoints keep their own.")
+    if args.model and (args.run_config or args.checkpoint):
+        raise SystemExit("--run-config and --checkpoint require --run-dir.")
+    if args.run_dir and (args.omics_mask is not None or args.omics_dir is not None):
+        raise SystemExit("--omics-mask and --omics-dir require --model.")
+    if not args.library and (args.id_column or args.name_column or args.smiles_column != "smiles"):
+        raise SystemExit("Column arguments require --library.")
+    if args.limit < 0 or args.batch_size < 1:
+        raise SystemExit("--limit must be non-negative and --batch-size must be positive.")
 
     compounds: list[dict] | None = None
     configured_cells: list[str] | str | None = None
@@ -257,15 +264,19 @@ def main() -> None:
             }
         ]
     else:
-        if cell_names == "all":
+        known_ids = None
+        if cell_names == "all" or any(config.data_source == "custom" for _, _, config, _ in runs):
             sources = {str(config.data_source) for _, _, config, _ in runs}
-            if len(sources) > 1:
+            if cell_names == "all" and len(sources) > 1:
                 logging.warning(
                     "The runs use the data sources %s; 'all' takes the cell lines of %s.",
                     sorted(sources), runs[0][2].data_source,
                 )
-            cell_names = available_cell_ids(runs[0][2], extra_features)
-        cells = resolve_cell_ids(cell_names)
+            available = available_cell_ids(runs[0][2], extra_features)
+            known_ids = set(available)
+            if cell_names == "all":
+                cell_names = available
+        cells = resolve_cell_ids(cell_names, known_ids=known_ids)
         logging.info("Predicting %d compounds on %d cell lines", len(library), len(cells))
 
         fold_predictions = []

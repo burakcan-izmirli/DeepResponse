@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import os
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Iterable as IterableABC
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -40,8 +42,9 @@ from config.constants import (
     WARM_RESTART_T_MULT,
 )
 from config.defaults import DefaultConfig
-from src.dataset.base_dataset_strategy import load_gene_axis
+from src.dataset.base_dataset_strategy import load_gene_axis, parse_omics_mask
 from src.evaluation import compute_metrics, evaluate_test_metrics
+from src.models.encoders.drug_encoder import DrugEncoder
 from src.models.pretrained_model import build_pretrained_model, save_pretrained_model
 from src.models import create_model, model_kwargs_from_config
 from utils.seed_setter import set_seed
@@ -205,9 +208,251 @@ class BaseTrainingStrategy(ABC):
         self._run_id = f"{now.strftime('%Y%m%d_%H%M%S')}_pid{os.getpid()}"
         self._log_run_id = f"{now.strftime('%Y-%m-%d_%H-%M-%S')}_pid{os.getpid()}"
 
+    score_selections = False
+
+    @staticmethod
     @abstractmethod
-    def train_and_evaluate_model(self, strategy_creator, dataset_input, comet_logger):
-        """Train and evaluate the model."""
+    def _ranking_enabled(split_type: str, ranking_weight: float) -> bool:
+        """Return whether the split supports ranking regularization."""
+
+    def train_and_evaluate_model(
+        self,
+        strategy_creator,
+        dataset_input,
+        comet_logger,
+    ) -> list[dict[str, float | str]]:
+        """Train and evaluate model across one or multiple folds."""
+        logging.info("Run isolation ID: %s", self._run_id)
+        all_fold_results: list[dict[str, float | str]] = []
+
+        model = None
+        initial_weights = None
+        trainable = ()
+
+        for fold_idx, data_fold in enumerate(
+            self._iter_data_folds(dataset_input), start=1
+        ):
+            if model is None:
+                dims = self._unpack_fold_data(data_fold, fold_idx)[0]
+                _, cell_input_shape = dims
+                model = self._create_training_model(strategy_creator, cell_input_shape)
+                if strategy_creator.n_splits > 1:
+                    initial_weights = io.BytesIO()
+                    torch.save(model.state_dict(), initial_weights)
+                    trainable = tuple(p.requires_grad for p in model.parameters())
+            else:
+                if initial_weights is None:
+                    raise ValueError("Received multiple folds for a single-split run.")
+                initial_weights.seek(0)
+                model.load_state_dict(torch.load(initial_weights, map_location="cpu", weights_only=True))
+                # Staged unfreezing changes flags that state_dict does not store.
+                for param, enabled in zip(model.parameters(), trainable):
+                    param.requires_grad_(enabled)
+
+            all_fold_results.append(
+                self._train_and_evaluate_single_fold(
+                    strategy_creator=strategy_creator,
+                    data_fold=data_fold,
+                    fold_idx=fold_idx,
+                    comet_logger=comet_logger,
+                    model=model,
+                )
+            )
+
+        self._log_final_cv_results(all_fold_results, comet_logger)
+        self._save_artifacts(strategy_creator, all_fold_results)
+        self._export_model(strategy_creator)
+        return all_fold_results
+
+    def _train_and_evaluate_single_fold(
+        self,
+        strategy_creator,
+        data_fold,
+        fold_idx: int,
+        comet_logger,
+        model: nn.Module | None = None,
+    ) -> dict[str, float | str]:
+        """Run one fold end-to-end and return test metrics."""
+        split_name = str(strategy_creator.split_type).replace("_", " ").title()
+        logging.info("%s", "=" * 60)
+        logging.info(
+            "Starting Training (%s Split) | Fold %d",
+            split_name,
+            fold_idx,
+        )
+        logging.info("%s", "=" * 60)
+        self._seed_fold(strategy_creator, fold_idx)
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        (
+            dims,
+            train_data,
+            valid_data,
+            test_data,
+            y_test_df,
+            fold_metadata,
+        ) = self._unpack_fold_data(data_fold, fold_idx)
+        _, cell_input_shape = dims
+
+        if model is None:
+            model = self._create_training_model(strategy_creator, cell_input_shape)
+
+        train_loader = self._get_dataloader(train_data)
+        val_loader = self._optional_dataloader(valid_data)
+        test_loader = self._optional_dataloader(test_data)
+        self._record_fold_context(
+            fold_metadata=fold_metadata,
+            fold_idx=fold_idx,
+            train_loader=train_loader,
+        )
+
+        mask = parse_omics_mask(strategy_creator.omics_mask)
+        if not all(mask):
+            model.noise_mask = torch.tensor(mask, device=self.device).view(1, -1, 1)
+        self._enable_cached_drug_embeddings(
+            strategy_creator,
+            model,
+            train_loader,
+            val_loader,
+            test_loader,
+        )
+
+        optimizer = self._create_optimizer(
+            model,
+            lr=strategy_creator.learning_rate,
+            weight_decay=strategy_creator.weight_decay,
+        )
+        scheduler, _scheduler_mode = self._create_scheduler(
+            strategy_creator, optimizer, len(train_loader)
+        )
+        checkpoint_path = self._get_checkpoint_path(strategy_creator, fold_idx)
+        logging.info("Checkpoint path: %s", checkpoint_path)
+        split_type = str(strategy_creator.split_type)
+        ranking_weight = float(strategy_creator.ranking_weight)
+
+        train_summary = self._run_training_loop(
+            model=model,
+            train_loader=train_loader,
+            val_loader=val_loader,
+            optimizer=optimizer,
+            scheduler=scheduler,
+            n_epochs=strategy_creator.epochs,
+            checkpoint_path=checkpoint_path,
+            fold_idx=fold_idx,
+            comet_logger=comet_logger,
+            use_amp=bool(strategy_creator.use_amp),
+            patience=int(strategy_creator.patience),
+            checkpoint_metric=str(strategy_creator.checkpoint_metric),
+            bounded_output=str(strategy_creator.bounded_output),
+            bounded_output_mode=str(strategy_creator.bounded_output_mode),
+            bounded_output_center=float(strategy_creator.bounded_output_center),
+            bounded_output_scale=float(strategy_creator.bounded_output_scale),
+            bounded_output_tau=float(strategy_creator.bounded_output_tau),
+            bounded_output_std_factor=float(
+                strategy_creator.bounded_output_std_factor
+            ),
+            bounded_output_min_scale=float(
+                strategy_creator.bounded_output_min_scale
+            ),
+            use_ranking=self._ranking_enabled(split_type, ranking_weight),
+            ranking_weight=ranking_weight,
+            ranking_group_mode=str(strategy_creator.ranking_group_mode),
+            variance_loss_weight=float(strategy_creator.variance_loss_weight),
+            variance_loss_min_ratio=float(strategy_creator.variance_loss_min_ratio),
+            response_decomposition=str(
+                getattr(strategy_creator, "response_decomposition", "none")
+            ),
+            drug_aux_loss_weight=float(
+                getattr(strategy_creator, "drug_aux_loss_weight", 0.0)
+            ),
+            drug_correlation_loss_weight=float(
+                getattr(strategy_creator, "drug_correlation_loss_weight", 0.0)
+            ),
+            cell_aux_loss_weight=float(
+                getattr(strategy_creator, "cell_aux_loss_weight", 0.0)
+            ),
+            target_aux_loss_weight=float(
+                getattr(strategy_creator, "target_aux_loss_weight", 0.0)
+            ),
+            target_aux_pos_weight=float(
+                getattr(strategy_creator, "target_aux_pos_weight", 5.0)
+            ),
+            split_type=split_type,
+            unfreeze_epoch=int(strategy_creator.unfreeze_epoch),
+            unfreeze_layers=int(strategy_creator.unfreeze_layers),
+            unfreeze_lr_factor=float(strategy_creator.unfreeze_lr_factor),
+            swa_start_pct=float(strategy_creator.swa_start_pct),
+            swa_lr=float(strategy_creator.swa_lr),
+        )
+
+        self._load_best_checkpoint(model, checkpoint_path)
+        if test_loader is None:
+            return dict(train_summary)
+
+        return self._evaluate_fold_checkpoints(
+            strategy_creator=strategy_creator,
+            model=model,
+            test_loader=test_loader,
+            y_test_df=y_test_df,
+            fold_metadata=fold_metadata,
+            train_summary=train_summary,
+            checkpoint_path=checkpoint_path,
+            fold_idx=fold_idx,
+            comet_logger=comet_logger,
+            score_selections=self.score_selections,
+        )
+
+    @staticmethod
+    def _unpack_fold_data(data_fold, fold_idx: int):
+        """Validate and unpack a fold tuple."""
+        if isinstance(data_fold, (tuple, list)) and len(data_fold) >= 5:
+            dims, train_data, valid_data, test_data, y_test_df = data_fold[:5]
+            metadata_raw = data_fold[5] if len(data_fold) > 5 else {}
+            fold_metadata = metadata_raw if isinstance(metadata_raw, dict) else {}
+            return dims, train_data, valid_data, test_data, y_test_df, fold_metadata
+
+        raise ValueError(
+            f"Unexpected data fold format at fold {fold_idx}: {type(data_fold)}"
+        )
+
+    def _iter_data_folds(self, dataset_input):
+        """Yield one or multiple folds from dataset input."""
+        if isinstance(dataset_input, tuple):
+            yield dataset_input
+            return
+
+        if isinstance(dataset_input, IterableABC):
+            yielded = False
+            for fold in dataset_input:
+                yielded = True
+                yield fold
+            if not yielded:
+                raise ValueError("Dataset iterator yielded no folds.")
+            return
+
+        raise ValueError(f"Unexpected dataset_input format: {type(dataset_input)}")
+
+    def _load_best_checkpoint(self, model: nn.Module, checkpoint_path: str) -> None:
+        """Load best-checkpoint weights into model; raises if checkpoint is missing."""
+        if not os.path.exists(checkpoint_path):
+            logging.critical("Checkpoint file not found: %s", checkpoint_path)
+            raise FileNotFoundError(f"Checkpoint file not found: {checkpoint_path}")
+        checkpoint = torch.load(
+            checkpoint_path,
+            map_location=self.device,
+            weights_only=True,
+        )
+        model.load_state_dict(checkpoint["model_state_dict"])
+        logging.info("Loaded %s from epoch %s", checkpoint.get("selection_rule", "checkpoint"), checkpoint.get("epoch", "n/a"))
+
+    @staticmethod
+    def _flatten_targets(y_test_df) -> np.ndarray:
+        """Convert test targets to a flattened numpy vector."""
+        if hasattr(y_test_df, "values"):
+            return y_test_df.values.flatten()
+        return np.asarray(y_test_df).flatten()
 
     @staticmethod
     @abstractmethod
@@ -288,15 +533,15 @@ class BaseTrainingStrategy(ABC):
 
     @staticmethod
     def _compute_train_epoch_metrics(
-        train_preds_list: list[np.ndarray],
-        train_targets_list: list[np.ndarray],
+        train_preds_list: list[torch.Tensor],
+        train_targets_list: list[torch.Tensor],
     ) -> tuple[dict[str, float], float]:
         """Compute train metrics and mse from collected batch outputs."""
         if not train_preds_list or not train_targets_list:
             raise ValueError("Training DataLoader yielded no batches.")
 
-        train_preds_np = np.concatenate(train_preds_list, axis=0).flatten()
-        train_targets_np = np.concatenate(train_targets_list, axis=0).flatten()
+        train_preds_np = torch.cat(train_preds_list).float().cpu().numpy().reshape(-1)
+        train_targets_np = torch.cat(train_targets_list).float().cpu().numpy().reshape(-1)
         train_metrics = compute_metrics(
             train_targets_np,
             train_preds_np,
@@ -803,7 +1048,7 @@ class BaseTrainingStrategy(ABC):
         """Resolve drug embedding from cache or encoder."""
         cached = batch.get("drug_embedding")
         if cached is not None:
-            return cached.to(self.device)
+            return model.drug_encoder.projection(cached.to(self.device))
         return model.drug_encoder.encode_smiles(batch["smiles"]).to(self.device)
 
     def _forward_batch(
@@ -830,7 +1075,6 @@ class BaseTrainingStrategy(ABC):
         self,
         loader: DataLoader,
         swa_model: AveragedModel,
-        base_model: nn.Module,
     ) -> None:
         """Recompute BatchNorm statistics for the SWA-averaged model."""
         momenta: dict[nn.Module, float | None] = {}
@@ -849,16 +1093,8 @@ class BaseTrainingStrategy(ABC):
 
         swa_model.train()
         self._freeze_modules_for_eval(swa_model.module)
-        self._freeze_modules_for_eval(base_model)
         for batch in loader:
-            cell_features = batch["cell_features"].to(self.device)
-            drug_emb = self._resolve_drug_embedding(batch, base_model)
-            pathway_features = batch.get("pathway_features")
-            if pathway_features is not None:
-                pathway_features = pathway_features.to(self.device)
-            swa_model.module(
-                drug_emb, cell_features, pathway_features=pathway_features
-            )
+            self._forward_batch(swa_model.module, batch)
 
         for module, momentum in momenta.items():
             module.momentum = momentum
@@ -1198,17 +1434,13 @@ class BaseTrainingStrategy(ABC):
         val_loader: DataLoader | None,
         test_loader: DataLoader | None,
     ) -> None:
-        """Pre-compute and cache drug embeddings when encoder is frozen."""
-        drug_representation_mode = str(
-            getattr(strategy_creator, "drug_representation_mode", "selformer")
-        )
-        if drug_representation_mode in {
-            "dual_view_graph",
-            "graph_only",
-        }:
+        """Cache only pooled SELFormer features so projection weights still receive gradients."""
+        encoder = model.drug_encoder
+        if not isinstance(encoder, DrugEncoder):
             return
-        has_staged_unfreeze = int(strategy_creator.unfreeze_epoch) >= 0 and int(strategy_creator.unfreeze_layers) > 0
-        if int(strategy_creator.trainable_encoder_layers) != 0 or has_staged_unfreeze:
+        if strategy_creator.unfreeze_epoch > 0 and strategy_creator.unfreeze_layers > 0:
+            return
+        if any(p.requires_grad for p in encoder.backbone.parameters()):
             return
 
         loaders = [
@@ -1232,18 +1464,19 @@ class BaseTrainingStrategy(ABC):
         )
         logging.info("Frozen encoder cache enabled: precomputing %d unique drug embeddings (batch=%d).", len(unique_smiles), cache_batch_size)
 
-        was_training = model.training
-        model.eval()
-        with torch.no_grad():
-            embeddings = model.encode_drugs(unique_smiles, batch_size=cache_batch_size)
-        if was_training:
-            model.train()
-            self._freeze_modules_for_eval(model)
+        was_training = encoder.backbone.training
+        encoder.backbone.eval()
+        cache = {}
+        try:
+            with torch.no_grad():
+                for start in range(0, len(unique_smiles), cache_batch_size):
+                    chunk = unique_smiles[start : start + cache_batch_size]
+                    tokens = encoder.tokenize(encoder.smiles_to_selfies(chunk))
+                    pooled = encoder.pool_backbone(tokens["input_ids"], tokens["attention_mask"])
+                    cache.update(zip(chunk, pooled.float().cpu()))
+        finally:
+            encoder.backbone.train(was_training)
 
-        cache = {
-            smi: emb.detach().cpu().to(dtype=torch.float32)
-            for smi, emb in zip(unique_smiles, embeddings)
-        }
         for loader in loaders:
             dataset = getattr(loader, "dataset", None)
             if dataset is not None and hasattr(dataset, "cached_drug_embeddings"):
@@ -1387,7 +1620,7 @@ class BaseTrainingStrategy(ABC):
             architecture = model_kwargs_from_config(
                 strategy_creator, self._last_cell_input_shape
             )
-            gene_axis = load_gene_axis(dataset_strategy.data_path)
+            gene_axis = self._last_fold_metadata.get("gene_axis") or load_gene_axis(dataset_strategy.data_path)
             selformer_source = DIR_PRETRAINED_SELFORMER
         else:
             architecture = dict(pretrained.architecture)
@@ -1693,21 +1926,14 @@ class BaseTrainingStrategy(ABC):
                 unfreeze_layers=unfreeze_layers,
                 unfreeze_lr_factor=unfreeze_lr_factor,
             )
+            current_lr = max(group.get("lr", 0.0) for group in optimizer.param_groups)
             start_time = time.time()
             model.train()
             self._freeze_modules_for_eval(model)
 
-            train_loss_total = 0.0
-            huber_total = 0.0
-            rank_total = 0.0
-            variance_total = 0.0
-            drug_aux_total = 0.0
-            drug_corr_total = 0.0
-            cell_aux_total = 0.0
-            target_aux_total = 0.0
-            n_batches = 0
-            train_preds_list: list[np.ndarray] = []
-            train_targets_list: list[np.ndarray] = []
+            batch_losses = []
+            train_preds_list = []
+            train_targets_list = []
 
             for batch in train_loader:
                 targets = self._batch_targets(batch)
@@ -1758,7 +1984,7 @@ class BaseTrainingStrategy(ABC):
                         )
 
                     drug_aux_loss = torch.tensor(0.0, device=self.device)
-                    if drug_aux_loss_weight > 0.0:
+                    if drug_aux_loss_weight > 0.0 or drug_correlation_loss_weight > 0.0:
                         drug_target = self._batch_optional_targets(
                             batch,
                             "drug_marginal_target",
@@ -1768,6 +1994,7 @@ class BaseTrainingStrategy(ABC):
                                 "Batch is missing drug_marginal_target for "
                                 f"{response_decomposition}."
                             )
+                    if drug_aux_loss_weight > 0.0:
                         drug_aux_loss = self._compute_weighted_huber(
                             criterion_train,
                             components["drug_effect"],
@@ -1777,15 +2004,6 @@ class BaseTrainingStrategy(ABC):
 
                     drug_corr_loss = torch.tensor(0.0, device=self.device)
                     if drug_correlation_loss_weight > 0.0:
-                        drug_target = self._batch_optional_targets(
-                            batch,
-                            "drug_marginal_target",
-                        )
-                        if drug_target is None:
-                            raise ValueError(
-                                "Batch is missing drug_marginal_target for "
-                                f"{response_decomposition}."
-                            )
                         drug_corr_loss = pearson_correlation_loss(
                             drug_target,
                             components["drug_effect"],
@@ -1850,31 +2068,20 @@ class BaseTrainingStrategy(ABC):
                     grad_clip_norm=GRAD_CLIP_NORM,
                 )
 
-                train_loss_total += float(loss.item())
-                huber_total += float(huber_loss.item())
-                rank_total += float(rank_loss.item())
-                variance_total += float(variance_loss.item())
-                drug_aux_total += float(drug_aux_loss.item())
-                drug_corr_total += float(drug_corr_loss.item())
-                cell_aux_total += float(cell_aux_loss.item())
-                target_aux_total += float(target_aux_loss.item())
-                n_batches += 1
-                train_preds_list.append(self._tensor_to_numpy(predictions))
-                train_targets_list.append(self._tensor_to_numpy(targets))
-
-            train_loss = train_loss_total / max(1, n_batches)
-            train_huber = huber_total / max(1, n_batches)
-            train_rank = rank_total / max(1, n_batches)
-            train_variance = variance_total / max(1, n_batches)
-            train_drug_aux = drug_aux_total / max(1, n_batches)
-            train_drug_corr = drug_corr_total / max(1, n_batches)
-            train_cell_aux = cell_aux_total / max(1, n_batches)
-            train_target_aux = target_aux_total / max(1, n_batches)
+                batch_losses.append(torch.stack((
+                    loss, huber_loss, rank_loss, variance_loss, drug_aux_loss,
+                    drug_corr_loss, cell_aux_loss, target_aux_loss,
+                )).detach())
+                train_preds_list.append(predictions.detach())
+                train_targets_list.append(batch["response"])
 
             train_metrics, train_mse = self._compute_train_epoch_metrics(
-                train_preds_list=train_preds_list,
-                train_targets_list=train_targets_list,
+                train_preds_list, train_targets_list
             )
+            (
+                train_loss, train_huber, train_rank, train_variance, train_drug_aux,
+                train_drug_corr, train_cell_aux, train_target_aux,
+            ) = torch.stack(batch_losses).cpu().double().mean(dim=0).tolist()
 
             val_loss, val_metrics = (
                 self._evaluate(model, val_loader, criterion_eval)
@@ -1894,13 +2101,12 @@ class BaseTrainingStrategy(ABC):
                 scheduler.step()
 
             elapsed = time.time() - start_time
-            current_lr = max(group.get("lr", 0.0) for group in optimizer.param_groups)
             val_mse = float(val_metrics.get("mse", float("nan")))
             if validate:
                 logging.info(
                     "[Fold %d | Epoch %d/%d] Time: %.1fs | LR: %.2e | "
                     "Train {Loss: %.4f, MSE: %.4f, R2: %.4f, PCC: %.4f} | "
-                    "Val {Loss: %.4f, MSE: %.4f, R2: %.4f, PCC: %.4f}",
+                    "Val {Loss: %.4f, MSE: %.4f, R2: %.4f, PCC: %.4f, RMSE: %.4f, Per-cell SCC: %.4f}",
                     fold_idx,
                     epoch,
                     n_epochs,
@@ -1914,6 +2120,8 @@ class BaseTrainingStrategy(ABC):
                     val_mse,
                     val_metrics["r2"],
                     val_metrics["pcc"],
+                    val_metrics["rmse"],
+                    val_metrics.get("per_cell_scc", float("nan")),
                 )
             else:
                 logging.info(
@@ -2015,7 +2223,7 @@ class BaseTrainingStrategy(ABC):
                 swa_n_averaged,
             )
             try:
-                self._update_bn_for_swa(train_loader, swa_model, model)
+                self._update_bn_for_swa(train_loader, swa_model)
             except Exception as exc:
                 logging.warning("SWA BN update failed (non-fatal): %s", exc)
 

@@ -84,12 +84,12 @@ def _bond_features(bond) -> list[int]:
 
 @lru_cache(maxsize=16384)
 def canonicalize_smiles(smiles: str) -> str:
-    """Return canonical SMILES, falling back to methane for invalid input."""
+    """Return canonical SMILES for a nonempty molecule."""
     if Chem is None:
         raise ImportError("RDKit is required for dual_view_graph drug encoding.")
     mol = Chem.MolFromSmiles(str(smiles))
     if mol is None or mol.GetNumAtoms() == 0:
-        return "C"
+        raise ValueError(f"Invalid SMILES: {smiles!r}")
     return Chem.MolToSmiles(mol, canonical=True)
 
 
@@ -102,8 +102,6 @@ def smiles_to_pyg_graph(smiles: str):
 
     canonical = canonicalize_smiles(str(smiles))
     mol = Chem.MolFromSmiles(canonical)
-    if mol is None or mol.GetNumAtoms() == 0:
-        mol = Chem.MolFromSmiles("C")
 
     atom_rows = [_atom_features(atom) for atom in mol.GetAtoms()]
     edge_index_rows: list[list[int]] = []

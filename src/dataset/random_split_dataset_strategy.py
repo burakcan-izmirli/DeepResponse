@@ -104,6 +104,10 @@ class RandomSplitDatasetStrategy(BaseDatasetStrategy):
     def _iter_kfold_splits(
         self, dataset_to_split: pd.DataFrame, random_state: Optional[int]
     ) -> Iterator[Tuple[Any, ...]]:
+        if int(self.n_splits) <= 1:
+            yield (1, 1, *self.split_dataset(dataset_to_split, random_state))
+            return
+
         dataset_with_identity = self._with_drug_identity(dataset_to_split)
         x_all = self._select_model_inputs(dataset_with_identity)
         y_all = dataset_with_identity[["pic50"]]
@@ -250,27 +254,6 @@ class RandomSplitDatasetStrategy(BaseDatasetStrategy):
         base_drug_smiles_lookup, base_cell_features_lookup = (
             self.create_drug_cell_dataset(dataset_df)
         )
-
-        if int(self.n_splits) <= 1:
-            x_train, x_val, x_test, y_train, y_val, y_test = self.split_dataset(
-                dataset_df, random_state
-            )
-            fold_output = self._build_fold_output(
-                dataset_df=dataset_df,
-                x_train=x_train,
-                x_val=x_val,
-                x_test=x_test,
-                y_train=y_train,
-                y_val=y_val,
-                y_test=y_test,
-                batch_size=batch_size,
-                fold_idx=1,
-                n_folds=1,
-                base_drug_smiles_lookup=base_drug_smiles_lookup,
-                base_cell_features_lookup=base_cell_features_lookup,
-            )
-            yield fold_output
-            return
 
         for (
             fold_idx,

@@ -200,20 +200,6 @@ class DrugCellStratifiedDatasetStrategy(BaseDatasetStrategy):
         )
         return fallback
 
-    def _build_xy_triplet(
-        self,
-        train_df: pd.DataFrame,
-        val_df: pd.DataFrame,
-        test_df: pd.DataFrame,
-    ) -> Tuple[pd.DataFrame, ...]:
-        x_train = self._select_model_inputs(train_df)
-        y_train = train_df[["pic50"]]
-        x_val = self._select_model_inputs(val_df)
-        y_val = val_df[["pic50"]]
-        x_test = self._select_model_inputs(test_df)
-        y_test = test_df[["pic50"]]
-        return x_train, x_val, x_test, y_train, y_val, y_test
-
     def split_dataset(
         self, dataset_df: pd.DataFrame, random_state: Optional[int]
     ) -> Tuple[pd.DataFrame, ...]:
