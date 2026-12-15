@@ -6,6 +6,7 @@ import logging
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
@@ -92,6 +93,13 @@ def _requires_tokenizer(architecture: dict) -> bool:
     return str(architecture.get("drug_representation_mode", "selformer")) in SELFIES_DRUG_MODES
 
 
+def validate_export_directory(path: Path | str) -> None:
+    """Reject destinations that could overwrite a model or unrelated files."""
+    path = Path(path)
+    if path.is_symlink() or (path.exists() and (not path.is_dir() or any(path.iterdir()))):
+        raise ValueError(f"--export_model requires a new or empty directory, got {path}.")
+
+
 def save_pretrained_model(
     output_dir: Path | str,
     *,
@@ -125,7 +133,7 @@ def save_pretrained_model(
         )
 
     output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
+    validate_export_directory(output_dir)
     payload = {
         "format_version": MODEL_FORMAT_VERSION,
         "model_state_dict": {key: value.cpu() for key, value in state_dict.items()},
@@ -138,19 +146,23 @@ def save_pretrained_model(
         "target_mean": float(target_mean),
         "provenance": dict(provenance or {}),
     }
-    torch.save(payload, output_dir / MODEL_FILENAME)
-
-    if _requires_tokenizer(architecture):
-        tokenizer_dir = output_dir / TOKENIZER_DIRNAME
-        tokenizer_dir.mkdir(parents=True, exist_ok=True)
-        source = Path(selformer_source)
-        for name in TOKENIZER_FILES:
-            if (source / name).exists():
-                shutil.copyfile(source / name, tokenizer_dir / name)
-        if not (tokenizer_dir / "config.json").exists():
-            raise FileNotFoundError(
-                f"{source} has no config.json, so the SELFormer tokenizer cannot be published."
-            )
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=output_dir.parent) as temp:
+        staged = Path(temp) / "model"
+        staged.mkdir()
+        if _requires_tokenizer(architecture):
+            source = Path(selformer_source)
+            if not (source / "config.json").is_file():
+                raise FileNotFoundError(
+                    f"{source} has no config.json, so the SELFormer tokenizer cannot be published."
+                )
+            tokenizer_dir = staged / TOKENIZER_DIRNAME
+            tokenizer_dir.mkdir()
+            for name in TOKENIZER_FILES:
+                if (source / name).is_file():
+                    shutil.copyfile(source / name, tokenizer_dir / name)
+        torch.save(payload, staged / MODEL_FILENAME)
+        staged.rename(output_dir)
     logger.info("Saved pretrained model to %s", output_dir)
     return output_dir
 

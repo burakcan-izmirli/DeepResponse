@@ -58,7 +58,6 @@ class DefaultConfig:
     drug_correlation_loss_weight: float = 0.0
     cell_aux_loss_weight: float = 0.0
     checkpoint_metric: str = "val_loss"
-    cache_datasets: bool = False
     hard_validation: bool = True
     ood_weighting: bool = True
     residual_target: bool = False

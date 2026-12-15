@@ -250,7 +250,6 @@ def log_configuration(args: Namespace) -> None:
             "unfreeze_lr_factor": unfreeze_lr_factor,
         },
         "Pipeline": {
-            "cache_datasets": getattr(args, "cache_datasets", defaults.cache_datasets),
             "cell_feature_normalization": (
                 effective_norm
                 if requested_norm == effective_norm
@@ -259,7 +258,7 @@ def log_configuration(args: Namespace) -> None:
             "residual_target": residual_label,
             "drug_identity_for_split": "smiles->name fallback (fixed)",
             "random_split_grouping": "(drug identity, cell) pair-grouped (fixed)",
-            "cross_domain_adaptation": "domain-wise zscore (fixed)",
+            "cross_domain_adaptation": "source training statistics",
         },
         "Logging": {
             "use_comet": getattr(args, "use_comet", defaults.use_comet),

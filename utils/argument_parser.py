@@ -421,12 +421,6 @@ def argument_parser() -> argparse.Namespace:
     )
 
     advanced_group.add_argument(
-        "--cache_datasets",
-        default=defaults.cache_datasets,
-        type=_parse_bool,
-        help="Cache preprocessed datasets in memory for speed",
-    )
-    advanced_group.add_argument(
         "--checkpoint_metric",
         default=defaults.checkpoint_metric,
         type=str,
@@ -622,8 +616,8 @@ def _validate_parsed_args(parser: ArgumentParser, args: argparse.Namespace) -> N
             "use_target_aux_loss=True requires target_aux_loss_weight > 0."
         )
 
-    if args.unfreeze_epoch >= 0 and args.unfreeze_epoch >= args.epochs:
-        parser.error("unfreeze_epoch must be less than total epochs or -1 to disable.")
+    if args.unfreeze_epoch != -1 and not 1 <= args.unfreeze_epoch < args.epochs:
+        parser.error("unfreeze_epoch must be a positive epoch below total epochs or -1 to disable.")
     if args.unfreeze_layers < 0:
         parser.error("unfreeze_layers must be >= 0")
     if args.unfreeze_lr_factor <= 0:
@@ -653,6 +647,13 @@ def _validate_parsed_args(parser: ArgumentParser, args: argparse.Namespace) -> N
                 f"finetune_scope={args.finetune_scope} keeps frozen; use --finetune_scope full "
                 "or --unfreeze_epoch -1."
             )
+    if args.export_model is not None:
+        from src.models.pretrained_model import validate_export_directory
+
+        try:
+            validate_export_directory(args.export_model)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.export_model is not None and args.n_splits > 1:
         parser.error(
             f"export_model would have to pick one of {args.n_splits} cross-validation "
