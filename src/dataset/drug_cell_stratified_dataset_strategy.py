@@ -218,6 +218,9 @@ class DrugCellStratifiedDatasetStrategy(BaseDatasetStrategy):
         self, dataset_df: pd.DataFrame, random_state: Optional[int]
     ) -> Tuple[pd.DataFrame, ...]:
         """Create strict disjoint train/validation/test splits."""
+        if self.training_mode == "full":
+            return self._full_training_split(dataset_df)
+
         logging.info("Splitting dataset for drug-cell stratified split.")
 
         dataset_df = self._with_drug_identity(dataset_df)
@@ -229,36 +232,42 @@ class DrugCellStratifiedDatasetStrategy(BaseDatasetStrategy):
             len(unique_cells),
         )
 
-        best = self._select_strict_test_holdout(
-            dataset_df,
-            unique_drugs,
-            unique_cells,
-            random_state,
-        )
-
-        logging.debug(
-            "Selected strict test holdout fraction %.3f -> strict test rows=%d, disjoint train/val pool=%d, total used=%d/%d",
-            best["frac"],
-            best["test_rows"],
-            best["train_val_rows"],
-            best["used_rows"],
-            len(dataset_df),
-        )
-
-        test_df = dataset_df[
-            dataset_df["drug_identity"].isin(best["test_drugs"])
-            & dataset_df["cell_line_name"].isin(best["test_cells"])
-        ].copy()
-
-        train_val_df = dataset_df[
-            dataset_df["drug_identity"].isin(best["train_drugs"])
-            & dataset_df["cell_line_name"].isin(best["train_cells"])
-        ].copy()
-
-        if len(test_df) < MIN_SPLIT_SAMPLES:
-            raise ValueError(
-                f"Test set too small: {len(test_df)} samples (minimum: {MIN_SPLIT_SAMPLES})"
+        if self.has_test_split:
+            best = self._select_strict_test_holdout(
+                dataset_df,
+                unique_drugs,
+                unique_cells,
+                random_state,
             )
+
+            logging.debug(
+                "Selected strict test holdout fraction %.3f -> strict test rows=%d, disjoint train/val pool=%d, total used=%d/%d",
+                best["frac"],
+                best["test_rows"],
+                best["train_val_rows"],
+                best["used_rows"],
+                len(dataset_df),
+            )
+
+            test_df = dataset_df[
+                dataset_df["drug_identity"].isin(best["test_drugs"])
+                & dataset_df["cell_line_name"].isin(best["test_cells"])
+            ].copy()
+
+            train_val_df = dataset_df[
+                dataset_df["drug_identity"].isin(best["train_drugs"])
+                & dataset_df["cell_line_name"].isin(best["train_cells"])
+            ].copy()
+
+            if len(test_df) < MIN_SPLIT_SAMPLES:
+                raise ValueError(
+                    f"Test set too small: {len(test_df)} samples (minimum: {MIN_SPLIT_SAMPLES})"
+                )
+        else:
+            best = {"test_drugs": set(), "test_cells": set()}
+            test_df = self._empty_like(dataset_df)
+            train_val_df = dataset_df.copy()
+
         if len(train_val_df) < MIN_SPLIT_SAMPLES * MIN_TRAIN_VAL_MULTIPLIER:
             raise ValueError(
                 f"Train/validation pool too small after strict holdout: {len(train_val_df)} samples"
@@ -311,7 +320,9 @@ class DrugCellStratifiedDatasetStrategy(BaseDatasetStrategy):
             test_pct,
         )
 
-        self._validate_r2_prerequisites(y_train, y_val, y_test)
+        self._validate_r2_prerequisites(
+            y_train, y_val, y_test if self.has_test_split else None
+        )
         return x_train, x_val, x_test, y_train, y_val, y_test
 
     def _iter_drug_cell_kfold_splits(

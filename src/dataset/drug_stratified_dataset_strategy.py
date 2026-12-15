@@ -113,7 +113,7 @@ class DrugStratifiedDatasetStrategy(BaseDatasetStrategy):
         val_df: pd.DataFrame,
         test_df: pd.DataFrame,
     ) -> None:
-        """Validate that drug identities are disjoint across splits."""
+        """Validate that drug identities are disjoint across splits (an empty split overlaps none)."""
         train_ids = set(train_df["drug_identity"].unique())
         val_ids = set(val_df["drug_identity"].unique())
         test_ids = set(test_df["drug_identity"].unique())
@@ -139,8 +139,12 @@ class DrugStratifiedDatasetStrategy(BaseDatasetStrategy):
         self, dataset_df: pd.DataFrame, random_state: Optional[int]
     ) -> Tuple[pd.DataFrame, ...]:
         """Split dataset by disjoint drug identities."""
+        if self.training_mode == "full":
+            return self._full_training_split(dataset_df)
+
         logging.info(
-            "Splitting dataset into train, validation, and test sets by drug identities."
+            "Splitting dataset into train%s sets by drug identities.",
+            ", validation, and test" if self.has_test_split else " and validation",
         )
         dataset_df = self._with_drug_identity(dataset_df)
         filtered_df = self._filter_rare_identities(dataset_df)
@@ -155,7 +159,9 @@ class DrugStratifiedDatasetStrategy(BaseDatasetStrategy):
         shuffled_identities = rng.permutation(unique_identities)
 
         n_identities = len(shuffled_identities)
-        test_split = max(1, int(n_identities * TEST_SPLIT_RATIO))
+        test_split = (
+            max(1, int(n_identities * TEST_SPLIT_RATIO)) if self.has_test_split else 0
+        )
         val_split = max(1, int(n_identities * VALIDATION_SPLIT_RATIO))
         train_split = n_identities - test_split - val_split
 
@@ -182,7 +188,7 @@ class DrugStratifiedDatasetStrategy(BaseDatasetStrategy):
 
         if len(val_df) < MIN_SPLIT_SAMPLES:
             raise ValueError(f"Validation set too small: {len(val_df)} samples")
-        if len(test_df) < MIN_SPLIT_SAMPLES:
+        if self.has_test_split and len(test_df) < MIN_SPLIT_SAMPLES:
             raise ValueError(f"Test set too small: {len(test_df)} samples")
 
         x_train = self._select_model_inputs(train_df)
@@ -205,7 +211,9 @@ class DrugStratifiedDatasetStrategy(BaseDatasetStrategy):
             test_identity_count,
         )
 
-        self._validate_r2_prerequisites(y_train, y_val, y_test)
+        self._validate_r2_prerequisites(
+            y_train, y_val, y_test if self.has_test_split else None
+        )
 
         return x_train, x_val, x_test, y_train, y_val, y_test
 

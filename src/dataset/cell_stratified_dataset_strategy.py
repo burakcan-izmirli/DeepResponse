@@ -50,6 +50,9 @@ class CellStratifiedDatasetStrategy(BaseDatasetStrategy):
         random_state: Optional[int],
     ) -> Tuple[pd.DataFrame, ...]:
         """Split dataset into train/validation/test sets by cell line."""
+        if self.training_mode == "full":
+            return self._full_training_split(dataset_df)
+
         unique_cells = dataset_df["cell_line_name"].unique()
 
         logging.info(
@@ -62,14 +65,19 @@ class CellStratifiedDatasetStrategy(BaseDatasetStrategy):
                 % (MIN_UNIQUE_CELLS_FOR_SPLIT, len(unique_cells))
             )
 
-        train_cells, test_cells = train_test_split(
-            unique_cells,
-            test_size=TEST_SPLIT_RATIO,
-            random_state=random_state,
-        )
+        if self.has_test_split:
+            train_cells, test_cells = train_test_split(
+                unique_cells,
+                test_size=TEST_SPLIT_RATIO,
+                random_state=random_state,
+            )
+            relative_val_size = VALIDATION_SPLIT_RATIO / (1 - TEST_SPLIT_RATIO)
+        else:
+            train_cells, test_cells = unique_cells, unique_cells[:0]
+            relative_val_size = VALIDATION_SPLIT_RATIO
         train_cells, val_cells = train_test_split(
             train_cells,
-            test_size=VALIDATION_SPLIT_RATIO / (1 - TEST_SPLIT_RATIO),
+            test_size=relative_val_size,
             random_state=random_state,
         )
 
@@ -97,7 +105,9 @@ class CellStratifiedDatasetStrategy(BaseDatasetStrategy):
             len(val_cells),
             len(test_cells),
         )
-        self._validate_r2_prerequisites(y_train, y_val, y_test)
+        self._validate_r2_prerequisites(
+            y_train, y_val, y_test if self.has_test_split else None
+        )
         return x_train, x_val, x_test, y_train, y_val, y_test
 
     def _iter_cell_kfold_splits(

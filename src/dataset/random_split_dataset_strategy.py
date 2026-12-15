@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, Iterator, Optional, Tuple
 
+import numpy as np
 import pandas as pd
 from sklearn.model_selection import GroupKFold, GroupShuffleSplit
 
@@ -39,8 +40,12 @@ class RandomSplitDatasetStrategy(BaseDatasetStrategy):
         random_state: Optional[int],
     ) -> Tuple[pd.DataFrame, ...]:
         """Split dataset into train/validation/test sets."""
+        if self.training_mode == "full":
+            return self._full_training_split(dataset_to_split)
+
         logging.info(
-            "Splitting dataset into train, validation, and test sets randomly."
+            "Splitting dataset into train%s sets randomly.",
+            ", validation, and test" if self.has_test_split else " and validation",
         )
 
         dataset_with_identity = self._with_drug_identity(dataset_to_split)
@@ -49,21 +54,26 @@ class RandomSplitDatasetStrategy(BaseDatasetStrategy):
         x_all = self._select_model_inputs(dataset_with_identity)
         y_all = dataset_with_identity[["pic50"]]
 
-        test_splitter = GroupShuffleSplit(
-            n_splits=1,
-            test_size=TEST_SPLIT_RATIO,
-            random_state=random_state,
-        )
-        train_val_idx, test_idx = next(
-            test_splitter.split(x_all, y_all, groups=groups)
-        )
+        if self.has_test_split:
+            test_splitter = GroupShuffleSplit(
+                n_splits=1,
+                test_size=TEST_SPLIT_RATIO,
+                random_state=random_state,
+            )
+            train_val_idx, test_idx = next(
+                test_splitter.split(x_all, y_all, groups=groups)
+            )
+            relative_val_size = VALIDATION_SPLIT_RATIO / (1.0 - TEST_SPLIT_RATIO)
+        else:
+            train_val_idx = np.arange(len(x_all))
+            test_idx = train_val_idx[:0]
+            relative_val_size = VALIDATION_SPLIT_RATIO
 
         x_train_val = x_all.iloc[train_val_idx]
         y_train_val = y_all.iloc[train_val_idx]
         x_test = x_all.iloc[test_idx]
         y_test = y_all.iloc[test_idx]
 
-        relative_val_size = VALIDATION_SPLIT_RATIO / (1.0 - TEST_SPLIT_RATIO)
         train_val_groups = groups.iloc[train_val_idx]
         val_splitter = GroupShuffleSplit(
             n_splits=1,
@@ -86,7 +96,9 @@ class RandomSplitDatasetStrategy(BaseDatasetStrategy):
         logging.info(
             f"Split sizes: Train={len(x_train)}, Val={len(x_val)}, Test={len(x_test)}"
         )
-        self._validate_r2_prerequisites(y_train, y_val, y_test)
+        self._validate_r2_prerequisites(
+            y_train, y_val, y_test if self.has_test_split else None
+        )
         return x_train, x_val, x_test, y_train, y_val, y_test
 
     def _iter_kfold_splits(
