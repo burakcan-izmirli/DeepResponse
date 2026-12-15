@@ -83,6 +83,7 @@ python deep_response.py [OPTIONS]
 | `--data_source` | `depmap` | Training data source (`depmap`, `gdsc`, `ccle`, `custom`) |
 | `--data_dir` | `None` | Data directory; required for `--data_source custom` |
 | `--split_type` | `random` | Splitting strategy (see below) |
+| `--training_mode` | `standard` | How much data trains and what is held out (see below) |
 | `--evaluation_source` | `None` | Evaluation source (required for `cross_domain`) |
 | `--trainable_encoder_layers` | `12` | SELFormer layers to fine-tune (`-1`=all, `0`=frozen) |
 | `--drug_representation_mode` | `selformer` | Drug encoder (`selformer`, `graph_only`, `dual_view_graph`) |
@@ -106,6 +107,44 @@ python deep_response.py [OPTIONS]
 | `drug_stratified` | Drug identities are disjoint across splits |
 | `drug_cell_stratified` | Both drugs and cells are stratified |
 | `cross_domain` | Train on `--data_source`, evaluate on `--evaluation_source` |
+
+#### Training Modes
+
+| `--training_mode` | Trains on | Holds out | Result |
+|---|---|---|---|
+| `standard` (default) | ~80% | ~10% validation, ~10% test | Best validation checkpoint, scored on the test split |
+| `validation` | ~90% | ~10% validation | Best validation checkpoint, no test metrics |
+| `full` | Every eligible sample | Nothing | The weights of the last of `--epochs` epochs |
+
+The percentages are approximate and describe one split of `--n_splits 1`. Cross-validation sizes
+follow `--n_splits` instead, and `drug_cell_stratified` reaches its strictly disjoint blocks by
+leaving the remaining drug-cell pairs out of every split, so its shares are lower throughout.
+
+`validation` and `full` train a single model, so they require `--n_splits 1`, and they are rejected
+for `cross_domain`, whose only result is the held-out evaluation. Both keep the validation logic of
+the chosen split: under `drug_stratified` the training and validation drug identities stay
+disjoint, and the validation identities are drawn from all eligible data rather than from a
+remaining pool. Normalization statistics, the additive global mean and the auxiliary targets are
+computed from the training rows of the mode, which in `full` is the whole dataset.
+
+`full` has no validation set, so early stopping, checkpoint selection and validation metrics are
+off, SWA defaults to off, and `--epochs` is the only stopping rule; choose it from a `validation`
+run rather than from the default. Passing `--swa_start_pct` explicitly still enables averaging, but
+the resulting checkpoint is neither selected nor exported. The cosine schedule spans `--epochs`, so
+a shorter budget anneals the learning rate over that budget instead of following the first epochs
+of a longer one. Training also keeps the final partial batch in this mode, so every sample is seen
+each epoch; the one exception is a trailing batch of a single row, which the cell encoder's batch
+normalization cannot process.
+
+```bash
+# 90/10 with drug-stratified validation, best validation checkpoint exported
+python deep_response.py --data_source depmap --split_type drug_stratified --n_splits 1 \
+  --training_mode validation --export_model pretrained_models/deep_response
+
+# Every eligible sample, a fixed 15 epochs, last epoch exported
+python deep_response.py --data_source depmap --split_type drug_stratified --n_splits 1 \
+  --training_mode full --epochs 15 --export_model pretrained_models/deep_response
+```
 
 #### Examples
 
@@ -185,8 +224,10 @@ python deep_response.py --data_source depmap --split_type random --n_splits 1 \
   --export_model pretrained_models/deep_response
 ```
 
-Export writes the best checkpoint of the run and requires `--n_splits 1`; with cross-validation the
-choice of fold would be arbitrary, so it is rejected.
+Export writes the checkpoint the run selected — the best validation checkpoint, or the last epoch
+under `--training_mode full` — and records the training mode, the number of training samples, the
+seed, the epoch count and the selection rule in the model's provenance. It requires `--n_splits 1`;
+with cross-validation the choice of fold would be arbitrary, so it is rejected.
 
 ### Inference
 
@@ -292,8 +333,12 @@ python deep_response.py \
 | `cell_head` | Cell encoder, fusion and prediction head |
 | `full` | Every parameter the pretrained model left unfrozen |
 
-Under `full`, the SELFormer backbone follows the `--trainable_encoder_layers` setting the model was
-pretrained with: a model pretrained with `0` keeps its backbone frozen, and only the drug
+`--training_mode` applies to fine-tuning as well: `validation` fine-tunes on ~90% of the user's
+data and keeps a validation split for checkpoint selection, and `full` fine-tunes on all of it for
+a fixed number of epochs. The pretrained normalization statistics are reused in every mode.
+
+Under the `full` scope, the SELFormer backbone follows the `--trainable_encoder_layers` setting the
+model was pretrained with: a model pretrained with `0` keeps its backbone frozen, and only the drug
 projections, the graph encoder, the cell encoder and the head are trained. Frozen submodules stay in
 evaluation mode, so their batch-normalization statistics and dropout do not drift.
 
