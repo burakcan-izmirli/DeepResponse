@@ -72,6 +72,11 @@ class DefaultConfig:
 
     omics_mask: str = "1,1,1,1"
 
+    pretrained_model: Optional[str] = None
+    finetune_scope: str = "head"
+    data_dir: Optional[str] = None
+    export_model: Optional[str] = None
+
     warm_restarts_t0: int = 10
     warm_restarts_t_mult: int = 2
 

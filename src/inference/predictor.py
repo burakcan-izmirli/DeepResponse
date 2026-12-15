@@ -16,12 +16,19 @@ import torch.nn as nn
 
 from config.constants import PROJECT_ROOT
 from dataset_creator.common.common_dataset_creator import BaseDatasetCreator
+from src.dataset.base_dataset_strategy import (
+    OMICS_ORDER,
+    load_omics_features,
+    normalize_cell_features,
+    parse_omics_mask,
+)
 from src.inference.checkpoints import (
     build_model,
     discover_fold_checkpoints,
     file_sha256,
     load_checkpoint_weights,
 )
+from src.models.pretrained_model import PretrainedModel, build_pretrained_model
 from src.strategy_resolver import StrategyResolver
 from src.training.base_training_strategy import BaseTrainingStrategy
 
@@ -36,8 +43,6 @@ except ImportError:
     sf = None
 
 logger = logging.getLogger(__name__)
-
-SELFIES_DRUG_MODES = {"selformer", "dual_view_graph"}
 
 DEFAULT_BATCH_SIZE = 256
 
@@ -184,7 +189,10 @@ def fold_cell_feature_statistics(
     return strategy, statistics
 
 
-def resolve_cell_ids(names: list[str]) -> list[tuple[str, str]]:
+def resolve_cell_ids(
+    names: list[str],
+    known_ids: set[str] | None = None,
+) -> list[tuple[str, str]]:
     """Map cell-line display names or DepMap ids to (display name, DepMap id) pairs."""
     display_by_id: dict[str, str] = {}
     id_by_clean_name: dict[str, str] = {}
@@ -203,7 +211,10 @@ def resolve_cell_ids(names: list[str]) -> list[tuple[str, str]]:
     seen: set[str] = set()
     for name in names:
         value = str(name).strip()
-        if value.upper().startswith("ACH-"):
+        if known_ids is not None and value in known_ids:
+            depmap_id = value
+            display = display_by_id.get(value, value)
+        elif value.upper().startswith("ACH-"):
             depmap_id = value
             display = display_by_id.get(value, value)
         else:
@@ -580,6 +591,145 @@ def predict_with_run(
             non_finite_predicted,
         )
     return fold_predictions, records
+
+
+def resolve_inference_omics_mask(
+    pretrained: PretrainedModel,
+    omics_mask: str | None = None,
+) -> list[float]:
+    """Resolve the omics mask a prediction reads, which can only narrow the model's own."""
+    trained = [float(value) for value in pretrained.omics_mask]
+    if omics_mask is None:
+        return trained
+    requested = [float(value) for value in parse_omics_mask(omics_mask)]
+    enabled = [
+        OMICS_ORDER[i] for i, (want, have) in enumerate(zip(requested, trained))
+        if want != 0.0 and have == 0.0
+    ]
+    if enabled:
+        raise ValueError(
+            f"This model was trained with omics mask {trained}, so {', '.join(enabled)} carries "
+            "no trained weights and cannot be switched on."
+        )
+    return requested
+
+
+def pretrained_cell_features(
+    pretrained: PretrainedModel,
+    omics_dir: Path | str | None = None,
+    feature_paths: list[Path | str] | None = None,
+    omics_mask: list[float] | None = None,
+) -> dict[str, np.ndarray]:
+    """Collect untransformed cell features for a pretrained model from the user's own files."""
+    features: dict[str, np.ndarray] = {}
+    for path in feature_paths or []:
+        archive = np.load(Path(path), allow_pickle=True)
+        file_axis = (
+            [str(gene) for gene in archive["__gene_axis__"].tolist()]
+            if "__gene_axis__" in archive.files
+            else None
+        )
+        if file_axis is not None and file_axis != pretrained.gene_axis:
+            raise ValueError(_gene_axis_mismatch(Path(path), file_axis, pretrained.gene_axis))
+        if file_axis is None:
+            logger.warning(
+                "%s stores no __gene_axis__; its gene order is assumed to match the model's.", path
+            )
+        for key in archive.files:
+            if key.startswith("__"):
+                continue
+            array = np.asarray(archive[key], dtype=np.float32)
+            if array.ndim == 2 and array.shape[0] != 4 and array.shape[1] == 4:
+                array = array.T
+            if array.shape != pretrained.cell_feature_mean.shape:
+                raise ValueError(
+                    f"{key} in {path} has shape {array.shape}, but the model was trained on "
+                    f"{pretrained.cell_feature_mean.shape}."
+                )
+            features[str(key)] = array
+
+    mask = pretrained.omics_mask if omics_mask is None else omics_mask
+    if omics_dir is not None:
+        supplied = load_omics_features(str(omics_dir), pretrained.gene_axis, mask)
+        if supplied is None:
+            raise ValueError(
+                f"{omics_dir} holds none of the omics tables this model reads: "
+                + ", ".join(
+                    f"{name}.csv"
+                    for name, value in zip(OMICS_ORDER, mask)
+                    if value != 0.0
+                )
+            )
+        features.update(supplied)
+    if not features:
+        raise ValueError(
+            "Give the cell lines' omics with --omics-dir or --extra-cell-features."
+        )
+    return features
+
+
+@torch.no_grad()
+def predict_with_pretrained_model(
+    pretrained: PretrainedModel,
+    library: pd.DataFrame,
+    cells: list[tuple[str, str]],
+    raw_features: dict[str, np.ndarray],
+    device: str,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    omics_mask: list[float] | None = None,
+) -> tuple[list[np.ndarray], list[dict]]:
+    """Predict every compound-cell pair with a pretrained model and its stored statistics."""
+    model = build_pretrained_model(pretrained, device)
+    mask = np.asarray(
+        pretrained.omics_mask if omics_mask is None else omics_mask, dtype=np.float32
+    ).reshape(-1, 1)
+    cell_ids = [depmap_id for _display, depmap_id in cells]
+    missing = [cell_id for cell_id in cell_ids if cell_id not in raw_features]
+    if missing:
+        raise KeyError(f"No omics features for {missing}.")
+
+    transformed = np.stack(
+        [
+            normalize_cell_features(
+                raw_features[cell_id],
+                pretrained.cell_feature_mean,
+                pretrained.cell_feature_std,
+                mask,
+            )
+            for cell_id in cell_ids
+        ]
+    )
+    cell_matrix = torch.tensor(transformed, device=device).float()
+    smiles = library["smiles"].astype(str).tolist()
+    predictions, encoded_rows, failed_rows = predict_compound_cell_grid(
+        model, smiles, cell_matrix, device, batch_size=batch_size
+    )
+    predictions = BaseTrainingStrategy._apply_target_inverse_transform(
+        predictions,
+        {
+            "target_transform": pretrained.target_transform,
+            "target_mean": pretrained.target_mean,
+        },
+    )
+    non_finite_predicted = int(
+        (~np.isfinite(predictions[np.asarray(encoded_rows)])).sum()
+    ) if encoded_rows else 0
+    record = {
+        "model": str(pretrained.directory),
+        "model_sha256": file_sha256(pretrained.directory / "model.pt"),
+        "library_compounds": len(smiles),
+        "encoded_compounds": len(encoded_rows),
+        "unencodable_compounds": len(failed_rows),
+        "unencodable_rows": failed_rows,
+        "non_finite_predictions": non_finite_predicted,
+    }
+    logger.info(
+        "Pretrained model done: %d/%d compounds encoded, %d unencodable",
+        len(encoded_rows),
+        len(smiles),
+        len(failed_rows),
+    )
+    return [predictions], [record]
 
 
 def assemble_prediction_table(
