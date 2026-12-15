@@ -9,7 +9,7 @@ import pandas as pd
 from sklearn.model_selection import GroupShuffleSplit
 
 from config.constants import VALIDATION_SPLIT_RATIO
-from src.dataset.base_dataset_strategy import BaseDatasetStrategy
+from src.dataset.base_dataset_strategy import BaseDatasetStrategy, load_gene_axis
 
 
 class CrossDomainDatasetStrategy(BaseDatasetStrategy):
@@ -99,8 +99,8 @@ class CrossDomainDatasetStrategy(BaseDatasetStrategy):
             self.create_drug_cell_dataset(evaluation_dataset)
         )
 
-        train_axis = self._load_gene_axis(self.data_path)
-        eval_axis = self._load_gene_axis(self.evaluation_data_path)
+        train_axis = load_gene_axis(self.data_path)
+        eval_axis = load_gene_axis(self.evaluation_data_path)
         train_by_key = {gene.upper(): gene for gene in train_axis}
         eval_by_key = {gene.upper(): gene for gene in eval_axis}
         shared_keys = [

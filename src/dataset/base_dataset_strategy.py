@@ -17,12 +17,166 @@ from config.constants import (
     PATHWAY_TARGET_FEATURES_FILENAME,
     VALIDATION_SPLIT_RATIO,
 )
+from dataset_creator.common.common_dataset_creator import BaseDatasetCreator
 from rdkit import Chem, DataStructs
 from rdkit.Chem import AllChem
 
 CELL_FEATURES_FILENAME = "cell_line_features.npz"
 GENE_AXIS_FILENAME = "gene_axis.csv"
+OMICS_ORDER = BaseDatasetCreator.OMICS_ORDER
 PARALLEL_LOADER_WORKERS = 3
+
+
+def _normalise_gene_name(name: object) -> str:
+    """Normalise a gene name the way the dataset creators do."""
+    text = str(name)
+    if "(" in text:
+        text = text.split("(")[0]
+    if "_" in text:
+        text = text.split("_")[0]
+    return BaseDatasetCreator.clean_string(text)
+
+
+def parse_omics_mask(omics_mask: str) -> List[int]:
+    """Parse an omics mask of four 0/1 values, at least one of them active."""
+    values = [int(value) for value in str(omics_mask).split(",")]
+    if len(values) != len(OMICS_ORDER) or not all(value in (0, 1) for value in values):
+        raise ValueError(
+            f"An omics mask must be {len(OMICS_ORDER)} comma-separated 0/1 values, "
+            f"got: '{omics_mask}'"
+        )
+    if sum(values) == 0:
+        raise ValueError(f"An omics mask must keep at least one channel, got: '{omics_mask}'")
+    return values
+
+
+def _read_omics_table(path: str, gene_axis: List[str]) -> Tuple[pd.DataFrame, List[str]]:
+    """Read one omics CSV of cell line rows and gene columns onto *gene_axis*."""
+    table = pd.read_csv(path)
+    if table.empty or table.shape[1] < 2:
+        raise ValueError(f"{path} must have a cell line column followed by one column per gene.")
+    table = table.rename(columns={table.columns[0]: "cell_line_name"})
+    table["cell_line_name"] = table["cell_line_name"].astype(str).str.strip()
+    duplicated_cells = int(table["cell_line_name"].duplicated().sum())
+    if duplicated_cells:
+        raise ValueError(
+            f"{path} lists {duplicated_cells} cell line(s) more than once; "
+            "give one row per cell line."
+        )
+    table = table.set_index("cell_line_name").apply(pd.to_numeric, errors="coerce")
+
+    axis_keys = [_normalise_gene_name(gene) for gene in gene_axis]
+    column_keys = [_normalise_gene_name(name) for name in table.columns]
+    duplicated_genes = len(column_keys) - len(set(column_keys))
+    if duplicated_genes:
+        logging.warning("%s has %d gene(s) in more than one column; averaging each.", path, duplicated_genes)
+    collapsed = table.T.groupby(column_keys).mean().T
+    matched = len(set(axis_keys) & set(collapsed.columns))
+    if not matched:
+        raise ValueError(
+            f"None of the {len(gene_axis)} genes the model was trained on appear in {path}; "
+            "give gene symbols as column names."
+        )
+    logging.info(
+        "%s: %d cell lines, %d of %d model genes matched; the rest take the training mean.",
+        path, len(collapsed), matched, len(gene_axis),
+    )
+    return collapsed.reindex(columns=axis_keys), list(collapsed.index)
+
+
+def load_omics_features(
+    data_dir: str,
+    gene_axis: List[str],
+    omics_mask: np.ndarray,
+) -> Optional[Dict[str, np.ndarray]]:
+    """Assemble cell features from the per-channel omics CSVs a user supplies in *data_dir*."""
+    active = [i for i, value in enumerate(np.asarray(omics_mask).flatten()) if value > 0]
+    paths = {i: os.path.join(data_dir, f"{OMICS_ORDER[i]}.csv") for i in active}
+    present = {i: path for i, path in paths.items() if os.path.exists(path)}
+    if not present:
+        return None
+    for channel in active:
+        if channel not in present:
+            logging.warning(
+                "The omics mask activates %s but %s is absent; the channel takes the training "
+                "mean, which is zero on the standardised scale the model reads.",
+                OMICS_ORDER[channel], paths[channel],
+            )
+
+    n_genes = len(gene_axis)
+    tables = {}
+    cells: List[str] = []
+    for channel, path in present.items():
+        aligned, index = _read_omics_table(path, gene_axis)
+        tables[channel] = aligned
+        cells.extend(cell for cell in index if cell not in cells)
+
+    features: Dict[str, np.ndarray] = {}
+    empty_cells: List[str] = []
+    for cell in cells:
+        matrix = np.full((len(OMICS_ORDER), n_genes), np.nan, dtype=np.float32)
+        for channel, aligned in tables.items():
+            if cell in aligned.index:
+                matrix[channel] = aligned.loc[cell].to_numpy(dtype=np.float32)
+        if not np.isfinite(matrix).any():
+            empty_cells.append(cell)
+            continue
+        features[cell] = matrix
+
+    if empty_cells:
+        logging.warning(
+            "Dropped %d cell line(s) without a single finite value: %s",
+            len(empty_cells), ", ".join(empty_cells[:5]),
+        )
+    if not features:
+        raise ValueError(f"The omics tables in {data_dir} hold no cell line with finite values.")
+    logging.info(
+        "Loaded %d cell lines from %s for channels %s.",
+        len(features), data_dir, [OMICS_ORDER[i] for i in sorted(present)],
+    )
+    return features
+
+
+def load_gene_axis(data_path: str) -> List[str]:
+    """Read the gene order the processed cell features of *data_path* are stored on."""
+    axis_path = os.path.join(os.path.dirname(data_path), GENE_AXIS_FILENAME)
+    features_path = os.path.join(os.path.dirname(data_path), CELL_FEATURES_FILENAME)
+
+    csv_axis = None
+    if os.path.exists(axis_path):
+        gene_df = pd.read_csv(axis_path)
+        gene_col = gene_df.columns[0]
+        csv_axis = [g for g in gene_df[gene_col].astype(str).tolist() if g]
+
+    npz_axis = None
+    if os.path.exists(features_path):
+        features_npz = np.load(features_path, allow_pickle=True)
+        if "__gene_axis__" in features_npz.files:
+            npz_axis = [str(g) for g in features_npz["__gene_axis__"].tolist() if str(g)]
+
+    if csv_axis is not None and npz_axis is not None and csv_axis != npz_axis:
+        raise ValueError(
+            f"{axis_path} lists {len(csv_axis)} genes and {features_path} stores {len(npz_axis)}, "
+            "and the two orders differ; the cell features would be read on the wrong gene axis."
+        )
+    if csv_axis is not None:
+        return csv_axis
+    if npz_axis is not None:
+        return npz_axis
+    raise FileNotFoundError(f"No gene axis in {os.path.dirname(data_path)}")
+
+
+def normalize_cell_features(
+    features: np.ndarray,
+    mean: np.ndarray,
+    std: np.ndarray,
+    omics_mask: np.ndarray,
+) -> np.ndarray:
+    """Standardise one cell's omics matrix and zero the channels the mask switches off."""
+    filled = np.where(np.isfinite(features), features, mean).astype(np.float32)
+    scaled = (filled - mean) / std
+    normalized = np.nan_to_num(scaled, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+    return normalized * omics_mask
 
 
 def collate_fn(batch: list[dict[str, object]]) -> dict[str, object]:
@@ -148,6 +302,8 @@ class BaseDatasetStrategy(ABC):
         omics_mask: str = "1,1,1,1",
         use_pathway_target_features: bool = False,
         split_order: str = "shuffle",
+        cell_features_override: Optional[Dict[str, np.ndarray]] = None,
+        cell_feature_stats: Optional[Tuple[np.ndarray, np.ndarray]] = None,
     ):
         """Initialize base dataset strategy state."""
         self.data_path = data_path
@@ -165,10 +321,14 @@ class BaseDatasetStrategy(ABC):
         self.residual_target = residual_target
         self._fingerprint_cache: dict = {}
         self._kgram_cache: dict = {}
-        mask_vals = [int(v) for v in omics_mask.split(",")]
-        self._omics_mask = np.array(mask_vals, dtype=np.float32).reshape(4, 1)
+        self._omics_mask = np.array(
+            parse_omics_mask(omics_mask), dtype=np.float32
+        ).reshape(len(OMICS_ORDER), 1)
         self.use_pathway_target_features = bool(use_pathway_target_features)
         self._pathway_target_cache: Optional[Dict[str, object]] = None
+        self.cell_features_override = cell_features_override
+        self._external_cell_feature_stats = cell_feature_stats
+        self.cell_feature_stats: Optional[Tuple[np.ndarray, np.ndarray]] = None
 
     def _select_model_inputs(self, dataset_df: pd.DataFrame) -> pd.DataFrame:
         """Select model input columns for DataLoader construction."""
@@ -291,6 +451,8 @@ class BaseDatasetStrategy(ABC):
         return pathway_rows, target_rows
 
     def _attach_cell_features(self, dataset_df: pd.DataFrame, base_dir: str) -> pd.DataFrame:
+        if self.cell_features_override is not None:
+            return self._attach_override_cell_features(dataset_df)
         features_path = os.path.join(base_dir, CELL_FEATURES_FILENAME)
         features_npz = np.load(features_path, allow_pickle=True)
         features_lookup = {
@@ -303,6 +465,30 @@ class BaseDatasetStrategy(ABC):
         dataset_df["cell_line_features"] = dataset_df["cell_line_name"].map(
             features_lookup
         )
+        return dataset_df
+
+    def _attach_override_cell_features(self, dataset_df: pd.DataFrame) -> pd.DataFrame:
+        """Attach caller-supplied cell features and drop rows without any."""
+        dataset_df = dataset_df.copy()
+        dataset_df["cell_line_name"] = dataset_df["cell_line_name"].astype(str)
+        dataset_df["cell_line_features"] = dataset_df["cell_line_name"].map(
+            self.cell_features_override
+        )
+        known = dataset_df["cell_line_features"].notna()
+        if not known.all():
+            missing_cells = sorted(set(dataset_df.loc[~known, "cell_line_name"]))
+            logging.warning(
+                "Dropped %d of %d response rows for %d cell line(s) without features: %s",
+                int((~known).sum()),
+                len(dataset_df),
+                len(missing_cells),
+                ", ".join(missing_cells[:5]),
+            )
+            dataset_df = dataset_df[known].reset_index(drop=True)
+        if dataset_df.empty:
+            raise ValueError(
+                "No response row is left after matching cell lines to the supplied features."
+            )
         return dataset_df
 
     def _read_dataset(self, path: str) -> pd.DataFrame:
@@ -338,20 +524,6 @@ class BaseDatasetStrategy(ABC):
             logging.info("Dataset loaded with %d samples.", len(dataset_raw))
         self._load_pathway_target_features(self.data_path)
         return {"dataset": dataset_raw, "evaluation_dataset": None}
-
-    def _load_gene_axis(self, data_path: str) -> List[str]:
-        axis_path = os.path.join(os.path.dirname(data_path), GENE_AXIS_FILENAME)
-        if os.path.exists(axis_path):
-            gene_df = pd.read_csv(axis_path)
-            gene_col = gene_df.columns[0]
-            genes = gene_df[gene_col].astype(str).tolist()
-            return [g for g in genes if g]
-
-        features_path = os.path.join(
-            os.path.dirname(data_path), CELL_FEATURES_FILENAME
-        )
-        features_npz = np.load(features_path, allow_pickle=True)
-        return [str(g) for g in features_npz["__gene_axis__"].tolist() if str(g)]
 
     @staticmethod
     def _map_feature_lookup(
@@ -901,6 +1073,9 @@ class BaseDatasetStrategy(ABC):
         cell_features_lookup: Union[pd.Series, Dict[str, np.ndarray]],
         cell_line_names: Optional[List[str]] = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
+        if self._external_cell_feature_stats is not None:
+            return self._validated_external_cell_feature_stats(cell_features_lookup)
+
         stacked = self._stack_cell_features(
             cell_features_lookup, cell_line_names
         ).astype(np.float32, copy=False)
@@ -939,6 +1114,31 @@ class BaseDatasetStrategy(ABC):
         )
         mean[valid_count == 0] = 0.0
         std[(valid_count <= 1) | (std < 1e-6)] = 1.0
+        self.cell_feature_stats = (mean, std)
+        return mean, std
+
+    def _validated_external_cell_feature_stats(
+        self,
+        cell_features_lookup: Union[pd.Series, Dict[str, np.ndarray]],
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Return the caller's cell feature statistics after checking they fit the data."""
+        mean, std = self._external_cell_feature_stats
+        mean = np.asarray(mean, dtype=np.float32)
+        std = np.asarray(std, dtype=np.float32)
+        values = (
+            cell_features_lookup.values()
+            if isinstance(cell_features_lookup, dict)
+            else list(cell_features_lookup)
+        )
+        sample = next(
+            (arr for arr in values if isinstance(arr, np.ndarray) and arr.ndim == 2), None
+        )
+        if sample is not None and sample.shape != mean.shape:
+            raise ValueError(
+                f"The supplied cell feature statistics have shape {mean.shape}, but the data's "
+                f"cell features have shape {sample.shape}."
+            )
+        self.cell_feature_stats = (mean, std)
         return mean, std
 
     def _apply_cell_feature_transform(
@@ -952,12 +1152,7 @@ class BaseDatasetStrategy(ABC):
         def transform(arr):
             if not isinstance(arr, np.ndarray):
                 return arr
-            filled = np.where(np.isfinite(arr), arr, mean).astype(np.float32)
-            scaled = (filled - mean) / std
-            normalized = np.nan_to_num(scaled, nan=0.0, posinf=0.0, neginf=0.0).astype(
-                np.float32
-            )
-            return normalized * mask
+            return normalize_cell_features(arr, mean, std, mask)
 
         return self._map_feature_lookup(cell_features_lookup, transform)
 
@@ -1172,6 +1367,11 @@ class BaseDatasetStrategy(ABC):
             raise ValueError(
                 "No valid data pairs found after filtering. Cannot proceed with an empty dataset."
             )
+        if is_training and len(x_data_filtered) < 2:
+            raise ValueError(
+                "A training split needs at least two samples; the cell encoder's batch "
+                f"normalization cannot run on {len(x_data_filtered)}."
+            )
 
         cell_features = np.array(
             x_data_filtered["cell_line_name"].map(cell_features_lookup).tolist()
@@ -1207,7 +1407,7 @@ class BaseDatasetStrategy(ABC):
             num_workers=num_workers,
             collate_fn=collate_fn,
             pin_memory=torch.cuda.is_available(),
-            drop_last=is_training,
+            drop_last=is_training and len(dataset) > batch_size,
         )
 
         if not is_training and "cell_line_name" in x_data_filtered.columns:
