@@ -5,7 +5,7 @@ from typing import Set
 
 PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
 
-DATA_SOURCES: Set[str] = {"depmap", "gdsc", "ccle"}
+DATA_SOURCES: Set[str] = {"depmap", "gdsc", "ccle", "custom"}
 SPLIT_TYPES: Set[str] = {
     "random",
     "cell_stratified",
@@ -28,6 +28,7 @@ DRUG_REPRESENTATION_MODES: Set[str] = {
     "dual_view_graph",
     "graph_only",
 }
+SELFIES_DRUG_MODES: Set[str] = {"selformer", "dual_view_graph"}
 GRAPH_ENCODER_TYPES: Set[str] = {"gine"}
 VIEW_FUSION_TYPES: Set[str] = {"concat"}
 BOUNDED_OUTPUT_CHOICES: Set[str] = {
@@ -52,6 +53,7 @@ RESPONSE_DECOMPOSITIONS: Set[str] = {
     "dual_view_additive",
 }
 ALLOWED_CHECKPOINT_METRICS: Set[str] = {"auto", "val_loss", "val_r2"}
+FINETUNE_SCOPES: Set[str] = {"head", "cell_head", "full"}
 
 DEFAULT_BOUNDED_OUTPUT_MODE: str = "train_stats_fixed"
 DEFAULT_BOUNDED_OUTPUT_CENTER: float = 0.0
@@ -81,3 +83,4 @@ DIR_CHECKPOINTS: str = "checkpoints"
 DIR_PRETRAINED_SELFORMER: Path = PROJECT_ROOT / "pretrained" / "selformer"
 
 PATHWAY_TARGET_FEATURES_FILENAME: str = "drug_pathway_target_features.npz"
+RESPONSE_FEATURES_FILENAME: str = "drug_response_features.csv"

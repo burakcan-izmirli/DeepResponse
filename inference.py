@@ -17,6 +17,7 @@ from pathlib import Path
 
 import torch
 
+from config.constants import SELFIES_DRUG_MODES
 from src.inference.checkpoints import (
     discover_fold_checkpoints,
     file_sha256,
@@ -24,14 +25,17 @@ from src.inference.checkpoints import (
     load_run_config,
 )
 from src.inference.config import load_inference_config
+from src.models.pretrained_model import load_pretrained_model
 from src.inference.predictor import (
     DEFAULT_BATCH_SIZE,
-    SELFIES_DRUG_MODES,
     assemble_prediction_table,
     available_cell_ids,
     compound_library_from_records,
     incomplete_compound_report,
     load_compound_library,
+    pretrained_cell_features,
+    predict_with_pretrained_model,
+    resolve_inference_omics_mask,
     predict_with_run,
     resolve_cell_ids,
     validate_run_supported,
@@ -49,9 +53,14 @@ def parse_arguments() -> argparse.Namespace:
         help="JSON file listing the compounds to predict and, optionally, the cell lines.",
     )
     parser.add_argument(
+        "--model",
+        default=None,
+        help="Pretrained model directory; the alternative to --run-dir for a published model.",
+    )
+    parser.add_argument(
         "--run-dir",
         action="append",
-        required=True,
+        default=None,
         help="Checkpoint directory of a training run; repeat to ensemble several runs.",
     )
     parser.add_argument(
@@ -75,6 +84,19 @@ def parse_arguments() -> argparse.Namespace:
         default=None,
         help="Comma-separated cell-line names or DepMap ACH ids, or 'all' for every cell line "
              "with omics features.",
+    )
+    parser.add_argument(
+        "--omics-dir",
+        default=None,
+        help="Directory of per-channel omics CSVs (gene_expression.csv, crispr.csv, "
+             "copy_number_variation.csv, methylation.csv), one row per cell line and one column "
+             "per gene.",
+    )
+    parser.add_argument(
+        "--omics-mask",
+        default=None,
+        help="Comma-separated binary mask over the 4 omics channels, to read fewer of them than "
+             "the model was trained on; defaults to the model's own mask.",
     )
     parser.add_argument(
         "--extra-cell-features",
@@ -113,27 +135,8 @@ def resolve_cell_selection(selection: str | list[str] | None) -> list[str] | str
     return [name for name in value.split(",") if name.strip()]
 
 
-def main() -> None:
-    """Run inference and write the predictions plus a provenance record."""
-    args = parse_arguments()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    started = dt.datetime.now().isoformat(timespec="seconds")
-
-    compounds: list[dict] | None = None
-    configured_cells: list[str] | str | None = None
-    if args.config:
-        compounds, configured_cells = load_inference_config(args.config)
-    if args.library:
-        compounds = None
-    elif compounds is None:
-        raise SystemExit("Give a compound library with --library, or 'compounds' in --config.")
-    cell_names = resolve_cell_selection(args.cell_lines or configured_cells)
-
-    requested_device = args.device or ("cuda:0" if torch.cuda.is_available() else "cpu")
-    device = requested_device if torch.cuda.is_available() or requested_device == "cpu" else "cpu"
-    output_dir = Path(args.output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-
+def resolve_runs(args: argparse.Namespace) -> list[tuple]:
+    """Resolve each requested run into its directory, configuration and fold checkpoints."""
     run_dirs = args.run_dir
     run_configs = args.run_config or [None] * len(run_dirs)
     if len(run_configs) != len(run_dirs):
@@ -167,8 +170,44 @@ def main() -> None:
         ]
     for _run_dir, _config_path, config, _checkpoints in runs:
         validate_run_supported(config)
-    require_selfies = any(
-        str(config.drug_representation_mode) in SELFIES_DRUG_MODES for _, _, config, _ in runs
+    return runs
+
+
+def main() -> None:
+    """Run inference and write the predictions plus a provenance record."""
+    args = parse_arguments()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    started = dt.datetime.now().isoformat(timespec="seconds")
+
+    if bool(args.model) == bool(args.run_dir):
+        raise SystemExit("Give either --model (a pretrained model) or --run-dir, not both.")
+    if args.omics_mask and not args.model:
+        raise SystemExit("--omics-mask applies to --model; a run's checkpoints keep their own.")
+
+    compounds: list[dict] | None = None
+    configured_cells: list[str] | str | None = None
+    if args.config:
+        compounds, configured_cells = load_inference_config(args.config)
+    if args.library:
+        compounds = None
+    elif compounds is None:
+        raise SystemExit("Give a compound library with --library, or 'compounds' in --config.")
+    cell_names = resolve_cell_selection(args.cell_lines or configured_cells)
+
+    requested_device = args.device or ("cuda:0" if torch.cuda.is_available() else "cpu")
+    device = requested_device if torch.cuda.is_available() or requested_device == "cpu" else "cpu"
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    pretrained = load_pretrained_model(args.model) if args.model else None
+    runs = [] if pretrained is not None else resolve_runs(args)
+    require_selfies = (
+        str(pretrained.architecture.get("drug_representation_mode")) in SELFIES_DRUG_MODES
+        if pretrained is not None
+        else any(
+            str(config.drug_representation_mode) in SELFIES_DRUG_MODES
+            for _, _, config, _ in runs
+        )
     )
 
     if compounds is not None:
@@ -186,46 +225,80 @@ def main() -> None:
         library = library.head(limit).reset_index(drop=True)
 
     extra_features = args.extra_cell_features
-    if cell_names == "all":
-        sources = {str(config.data_source) for _, _, config, _ in runs}
-        if len(sources) > 1:
-            logging.warning(
-                "The runs use the data sources %s; 'all' takes the cell lines of %s.",
-                sorted(sources), runs[0][2].data_source,
-            )
-        cell_names = available_cell_ids(runs[0][2], extra_features)
-    cells = resolve_cell_ids(cell_names)
-    logging.info("Predicting %d compounds on %d cell lines", len(library), len(cells))
-
-    fold_predictions = []
-    records = []
-    run_provenance = []
-    for run_dir, config_path, config, checkpoints in runs:
-        predictions, run_records = predict_with_run(
-            config,
-            run_dir,
+    omics_mask = None
+    if pretrained is not None:
+        omics_mask = resolve_inference_omics_mask(pretrained, args.omics_mask)
+        raw_features = pretrained_cell_features(
+            pretrained, args.omics_dir, extra_features, omics_mask=omics_mask
+        )
+        selected = list(raw_features) if cell_names == "all" else cell_names
+        cells = resolve_cell_ids(selected, known_ids=set(raw_features))
+        logging.info("Predicting %d compounds on %d cell lines", len(library), len(cells))
+        fold_predictions, records = predict_with_pretrained_model(
+            pretrained,
             library,
             cells,
+            raw_features,
             device,
-            checkpoints=checkpoints,
-            cache_dir=output_dir / "fold_statistics",
             batch_size=int(args.batch_size),
-            extra_feature_paths=extra_features,
+            omics_mask=omics_mask,
         )
-        fold_predictions.extend(predictions)
-        records.extend(run_records)
-        run_provenance.append(
+        run_provenance = [
             {
-                "run": run_dir.name,
-                "run_config": str(config_path),
-                "split_type": str(config.split_type),
-                "partition_seed": int(config.random_state),
-                "data_source": str(config.data_source),
-                "drug_representation_mode": str(config.drug_representation_mode),
-                "response_decomposition": str(getattr(config, "response_decomposition", "none")),
-                "use_pathway_input": bool(getattr(config, "use_pathway_input", False)),
+                "model": str(Path(args.model).resolve()),
+                "gene_axis_length": len(pretrained.gene_axis),
+                "omics_mask": omics_mask,
+                "trained_omics_mask": pretrained.omics_mask,
+                "target_transform": pretrained.target_transform,
+                "drug_representation_mode": str(
+                    pretrained.architecture.get("drug_representation_mode")
+                ),
+                "provenance": pretrained.provenance,
             }
-        )
+        ]
+    else:
+        if cell_names == "all":
+            sources = {str(config.data_source) for _, _, config, _ in runs}
+            if len(sources) > 1:
+                logging.warning(
+                    "The runs use the data sources %s; 'all' takes the cell lines of %s.",
+                    sorted(sources), runs[0][2].data_source,
+                )
+            cell_names = available_cell_ids(runs[0][2], extra_features)
+        cells = resolve_cell_ids(cell_names)
+        logging.info("Predicting %d compounds on %d cell lines", len(library), len(cells))
+
+        fold_predictions = []
+        records = []
+        run_provenance = []
+        for run_dir, config_path, config, checkpoints in runs:
+            predictions, run_records = predict_with_run(
+                config,
+                run_dir,
+                library,
+                cells,
+                device,
+                checkpoints=checkpoints,
+                cache_dir=output_dir / "fold_statistics",
+                batch_size=int(args.batch_size),
+                extra_feature_paths=extra_features,
+            )
+            fold_predictions.extend(predictions)
+            records.extend(run_records)
+            run_provenance.append(
+                {
+                    "run": run_dir.name,
+                    "run_config": str(config_path),
+                    "split_type": str(config.split_type),
+                    "partition_seed": int(config.random_state),
+                    "data_source": str(config.data_source),
+                    "drug_representation_mode": str(config.drug_representation_mode),
+                    "response_decomposition": str(
+                        getattr(config, "response_decomposition", "none")
+                    ),
+                    "use_pathway_input": bool(getattr(config, "use_pathway_input", False)),
+                }
+            )
 
     if not fold_predictions:
         raise SystemExit("No checkpoint produced predictions.")
@@ -268,6 +341,7 @@ def main() -> None:
         "library": str(Path(args.library).resolve()) if args.library else None,
         "library_sha256": file_sha256(args.library) if args.library else None,
         "compound_source": "configuration file" if compounds is not None else "library CSV",
+        "omics_dir": str(Path(args.omics_dir).resolve()) if args.omics_dir else None,
         "compounds": int(len(table)),
         "rejected_compounds": int(len(rejected)),
         "rejected_csv": str(rejected_path) if rejected_path else None,

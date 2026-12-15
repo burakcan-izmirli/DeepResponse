@@ -11,7 +11,6 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from src.models import create_model, model_kwargs_from_config
 from src.training.base_training_strategy import BaseTrainingStrategy
 
 
@@ -43,10 +42,7 @@ class StratifiedSplitTrainingStrategy(BaseTrainingStrategy):
             _, cell_input_shape = dims
 
             if model is None:
-                model = create_model(
-                    **model_kwargs_from_config(strategy_creator, cell_input_shape),
-                    device=self.device,
-                )
+                model = self._create_training_model(strategy_creator, cell_input_shape)
                 buf = io.BytesIO()
                 torch.save(model.state_dict(), buf)
                 initial_weights = buf
@@ -66,6 +62,7 @@ class StratifiedSplitTrainingStrategy(BaseTrainingStrategy):
 
         self._log_final_cv_results(all_fold_results, comet_logger)
         self._save_artifacts(strategy_creator, all_fold_results)
+        self._export_model(strategy_creator)
         return all_fold_results
 
     def _train_and_evaluate_single_fold(
@@ -99,10 +96,7 @@ class StratifiedSplitTrainingStrategy(BaseTrainingStrategy):
         ranking_weight = float(strategy_creator.ranking_weight)
 
         if model is None:
-            model = create_model(
-                **model_kwargs_from_config(strategy_creator, cell_input_shape),
-                device=self.device,
-            )
+            model = self._create_training_model(strategy_creator, cell_input_shape)
 
         train_loader = self._get_dataloader(train_data)
         val_loader = self._get_dataloader(valid_data)

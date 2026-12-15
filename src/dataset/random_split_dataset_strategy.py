@@ -15,30 +15,6 @@ from src.dataset.base_dataset_strategy import BaseDatasetStrategy
 class RandomSplitDatasetStrategy(BaseDatasetStrategy):
     """Random split dataset strategy."""
 
-    def __init__(
-        self,
-        data_path: str,
-        evaluation_data_path: Optional[str] = None,
-        hard_validation: bool = True,
-        ood_weighting: bool = True,
-        residual_target: bool = False,
-        n_splits: int = 1,
-        omics_mask: str = "1,1,1,1",
-        use_pathway_target_features: bool = False,
-        split_order: str = "shuffle",
-    ) -> None:
-        super().__init__(
-            data_path=data_path,
-            evaluation_data_path=evaluation_data_path,
-            hard_validation=hard_validation,
-            ood_weighting=ood_weighting,
-            residual_target=residual_target,
-            n_splits=n_splits,
-            omics_mask=omics_mask,
-            use_pathway_target_features=use_pathway_target_features,
-            split_order=split_order,
-        )
-
     def _resolve_kfold_count(self, n_items: int) -> int:
         requested = max(1, int(self.n_splits))
         if requested <= 1:

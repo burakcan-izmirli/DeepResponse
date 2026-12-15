@@ -5,12 +5,15 @@ from __future__ import annotations
 import argparse
 import logging
 from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser
+from pathlib import Path
 from typing import Any
 
 from config.defaults import DefaultConfig
+from src.dataset.base_dataset_strategy import parse_omics_mask
 from config.constants import (
     ALLOWED_CHECKPOINT_METRICS,
     DATA_SOURCES,
+    FINETUNE_SCOPES,
     DRUG_REPRESENTATION_MODES,
     ENCODER_POOLING_CHOICES,
     FUSION_TYPES,
@@ -41,6 +44,7 @@ def argument_parser() -> argparse.Namespace:
     training_group = parser.add_argument_group("Training Hyperparameters")
     model_group = parser.add_argument_group("Model Architecture")
     advanced_group = parser.add_argument_group("Advanced Techniques")
+    finetune_group = parser.add_argument_group("Fine-tuning")
 
     tracking_group.add_argument(
         "-uc",
@@ -442,6 +446,39 @@ def argument_parser() -> argparse.Namespace:
         help="Grouping strategy for pairwise ranking regularization",
     )
 
+    finetune_group.add_argument(
+        "--pretrained_model",
+        default=defaults.pretrained_model,
+        type=str,
+        help="Pretrained model directory to fine-tune from; its architecture and normalization "
+             "statistics replace the model architecture options",
+    )
+    finetune_group.add_argument(
+        "--finetune_scope",
+        default=defaults.finetune_scope,
+        type=str,
+        choices=sorted(FINETUNE_SCOPES),
+        help="Which parts to train when fine-tuning: prediction head only, cell encoder and head, "
+             "or every parameter the pretrained model left unfrozen (a backbone pretrained with "
+             "trainable_encoder_layers=0 stays frozen)",
+    )
+    finetune_group.add_argument(
+        "--data_dir",
+        default=defaults.data_dir,
+        type=str,
+        help="Directory holding drug_response_features.csv and either cell_line_features.npz "
+             "or per-channel omics CSVs (gene_expression.csv, crispr.csv, "
+             "copy_number_variation.csv, methylation.csv); defaults to the data source's "
+             "processed directory",
+    )
+    finetune_group.add_argument(
+        "--export_model",
+        default=defaults.export_model,
+        type=str,
+        help="Directory to write a pretrained model to after training, for inference and further "
+             "fine-tuning",
+    )
+
     args = parser.parse_args()
     _validate_parsed_args(parser, args)
     return args
@@ -501,16 +538,9 @@ def _validate_parsed_args(parser: ArgumentParser, args: argparse.Namespace) -> N
         )
 
     try:
-        mask_vals = [int(v) for v in args.omics_mask.split(",")]
-        if len(mask_vals) != 4 or not all(v in (0, 1) for v in mask_vals):
-            raise ValueError
-        if sum(mask_vals) == 0:
-            raise ValueError
-    except ValueError:
-        parser.error(
-            "--omics_mask must be 4 comma-separated 0/1 values with at least one 1, "
-            f"got: '{args.omics_mask}'"
-        )
+        parse_omics_mask(args.omics_mask)
+    except ValueError as exc:
+        parser.error(f"--omics_mask: {exc}")
 
     if args.n_splits <= 0:
         parser.error(f"n_splits must be positive, got: {args.n_splits}")
@@ -563,6 +593,25 @@ def _validate_parsed_args(parser: ArgumentParser, args: argparse.Namespace) -> N
         parser.error(f"warm_restarts_t0 must be >= 1, got: {args.warm_restarts_t0}")
     if args.warm_restarts_t_mult < 1:
         parser.error(f"warm_restarts_t_mult must be >= 1, got: {args.warm_restarts_t_mult}")
+
+    if args.pretrained_model is not None:
+        if not Path(args.pretrained_model).exists():
+            parser.error(f"pretrained_model not found: {args.pretrained_model}")
+        if args.unfreeze_epoch >= 0 and args.finetune_scope != "full":
+            parser.error(
+                "staged unfreezing applies to the drug encoder, which "
+                f"finetune_scope={args.finetune_scope} keeps frozen; use --finetune_scope full "
+                "or --unfreeze_epoch -1."
+            )
+    if args.export_model is not None and args.n_splits > 1:
+        parser.error(
+            f"export_model would have to pick one of {args.n_splits} cross-validation "
+            "folds; export from a single training run with --n_splits 1."
+        )
+    if args.data_dir is not None and not Path(args.data_dir).is_dir():
+        parser.error(f"data_dir is not a directory: {args.data_dir}")
+    if args.data_source == "custom" and args.data_dir is None:
+        parser.error("data_source 'custom' requires --data_dir.")
 
     if args.split_type == "cross_domain" and args.evaluation_source is None:
         parser.error("evaluation_source is required when split_type is 'cross_domain'")

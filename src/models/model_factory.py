@@ -65,6 +65,8 @@ def create_drug_encoder(
     graph_dropout: float = 0.15,
     view_fusion: str = "concat",
     view_dropout: float = 0.10,
+    selformer_path: Path | str | None = None,
+    load_selformer_weights: bool = True,
 ) -> DrugEncoder | DualViewGraphDrugEncoder | GraphOnlyDrugEncoder:
     """Create drug encoder."""
     if pooling not in ENCODER_POOLING_CHOICES:
@@ -101,9 +103,10 @@ def create_drug_encoder(
         )
 
     selformer = DrugEncoder(
-        model_path=str(DIR_PRETRAINED_SELFORMER),
+        model_path=str(selformer_path or DIR_PRETRAINED_SELFORMER),
         pooling=pooling,
         trainable_layers=trainable_layers,
+        load_pretrained_weights=load_selformer_weights,
     )
     if mode == "selformer":
         return selformer
@@ -168,6 +171,8 @@ def create_model(
     pathway_projection_dim: int = 32,
     use_target_aux_loss: bool = False,
     target_aux_dim: int = 0,
+    selformer_path: Path | str | None = None,
+    load_selformer_weights: bool = True,
 ) -> DrugResponseModel:
     """Create drug response model."""
     logging.info(
@@ -186,6 +191,8 @@ def create_model(
         graph_dropout=graph_dropout,
         view_fusion=view_fusion,
         view_dropout=view_dropout,
+        selformer_path=selformer_path,
+        load_selformer_weights=load_selformer_weights,
     )
     cell_encoder = create_cell_encoder(
         cell_input_shape=cell_input_shape,
