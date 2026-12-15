@@ -35,7 +35,7 @@ class DrugEncoder(nn.Module):
         self.tokenizer = RobertaTokenizerFast.from_pretrained(model_path)
 
         config = RobertaConfig.from_pretrained(model_path)
-        config.output_hidden_states = True
+        config.output_hidden_states = False
         if load_pretrained_weights:
             self.backbone = RobertaModel.from_pretrained(model_path, config=config)
         else:
@@ -87,9 +87,11 @@ class DrugEncoder(nn.Module):
         """Cached single-SMILES to SELFIES conversion."""
         try:
             sel = sf.encoder(smi)
-            return sel if sel is not None else "[C]"
-        except Exception:
-            return "[C]"
+        except sf.EncoderError as exc:
+            raise ValueError(f"Cannot encode SMILES as SELFIES: {smi!r}") from exc
+        if not sel:
+            raise ValueError(f"Empty SELFIES for SMILES: {smi!r}")
+        return sel
 
     def tokenize(self, selfies_list: list[str]) -> dict[str, torch.Tensor]:
         """Tokenize SELFIES strings and move to model device."""
@@ -121,20 +123,17 @@ class DrugEncoder(nn.Module):
         if attention_mask is None:
             attention_mask = (input_ids != self.tokenizer.pad_token_id).long()
 
+        return self.projection(self.pool_backbone(input_ids, attention_mask))
+
+    def pool_backbone(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
+        """Pool SELFormer outputs before the trainable projection."""
         outputs = self.backbone(input_ids=input_ids, attention_mask=attention_mask)
-        pooled = self._pool(outputs.last_hidden_state, attention_mask)
-        return self.projection(pooled)
+        return self._pool(outputs.last_hidden_state, attention_mask)
 
     def encode_smiles(self, smiles_list: list[str]) -> torch.Tensor:
         """Encode SMILES strings into fixed-size embeddings."""
         device = next(self.parameters()).device
-        uncached_smiles: list[str] = []
-        uncached_indices: list[int] = []
-        for idx, smi in enumerate(smiles_list):
-            if smi not in self._token_cache:
-                uncached_smiles.append(smi)
-                uncached_indices.append(idx)
-
+        uncached_smiles = [smi for smi in dict.fromkeys(smiles_list) if smi not in self._token_cache]
         if uncached_smiles:
             selfies = self.smiles_to_selfies(uncached_smiles)
             tokens = self.tokenizer(

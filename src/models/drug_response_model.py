@@ -96,6 +96,7 @@ class DrugResponseModel(nn.Module):
             cell_feature_noise_std = (
                 0.0 if self.fusion_type == "xattn_dcn_residual" else 0.01
             )
+        self.register_buffer("noise_mask", None, persistent=False)
         self.cell_feature_noise_std = max(0.0, float(cell_feature_noise_std))
 
         self.head = FusionHead(
@@ -155,6 +156,8 @@ class DrugResponseModel(nn.Module):
             and torch.is_floating_point(cell_features)
         ):
             noise = torch.randn_like(cell_features) * self.cell_feature_noise_std
+            if self.noise_mask is not None:
+                noise = noise * self.noise_mask
             return cell_features + noise
         return cell_features
 
