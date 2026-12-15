@@ -31,14 +31,19 @@ from config.constants import (
     COSINE_ETA_MIN_SCALE,
     DIR_CHECKPOINTS,
     DIR_LOGS,
+    DIR_PRETRAINED_SELFORMER,
     EARLY_STOP_MIN_DELTA,
+    FINETUNE_SCOPES,
     GRAD_CLIP_NORM,
     SAMPLE_WEIGHT_EPS,
     WARM_RESTART_T_0,
     WARM_RESTART_T_MULT,
 )
 from config.defaults import DefaultConfig
+from src.dataset.base_dataset_strategy import load_gene_axis
 from src.evaluation import compute_metrics, evaluate_test_metrics
+from src.models.pretrained_model import build_pretrained_model, save_pretrained_model
+from src.models import create_model, model_kwargs_from_config
 from utils.seed_setter import set_seed
 
 
@@ -190,6 +195,9 @@ class BaseTrainingStrategy(ABC):
         self.checkpoint_dir = DIR_CHECKPOINTS
         Path(self.checkpoint_dir).mkdir(parents=True, exist_ok=True)
         now = datetime.now()
+        self._last_cell_input_shape: tuple = ()
+        self._last_fold_metadata: dict = {}
+        self._last_fold_idx: int = 1
         self._run_id = f"{now.strftime('%Y%m%d_%H%M%S')}_pid{os.getpid()}"
         self._log_run_id = f"{now.strftime('%Y-%m-%d_%H-%M-%S')}_pid{os.getpid()}"
 
@@ -670,6 +678,74 @@ class BaseTrainingStrategy(ABC):
             global_mean,
         )
 
+    @staticmethod
+    def _frozen_module_names(finetune_scope: str) -> tuple[str, ...]:
+        """Name the model submodules a fine-tuning scope keeps fixed."""
+        scope = str(finetune_scope or "full").lower()
+        if scope not in FINETUNE_SCOPES:
+            raise ValueError(
+                f"Unknown finetune_scope: {finetune_scope!r}. Allowed: {sorted(FINETUNE_SCOPES)}"
+            )
+        if scope == "head":
+            return ("drug_encoder", "cell_encoder")
+        if scope == "cell_head":
+            return ("drug_encoder",)
+        return ()
+
+    def _apply_finetune_scope(self, model: nn.Module, finetune_scope: str) -> None:
+        """Freeze the submodules of the requested fine-tuning scope and record them."""
+        frozen_names = self._frozen_module_names(finetune_scope)
+        model._frozen_module_names = list(frozen_names)
+        for name in frozen_names:
+            module = getattr(model, name, None)
+            if module is None:
+                continue
+            for param in module.parameters():
+                param.requires_grad = False
+        self._freeze_modules_for_eval(model)
+        trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        total = sum(p.numel() for p in model.parameters())
+        logging.info(
+            "Fine-tuning scope '%s': %s of %s parameters trainable, frozen modules: %s",
+            finetune_scope,
+            f"{trainable:,}",
+            f"{total:,}",
+            ", ".join(frozen_names) or "none",
+        )
+        if trainable == 0:
+            raise ValueError(
+                f"Fine-tuning scope '{finetune_scope}' leaves no trainable parameter."
+            )
+
+    @staticmethod
+    def _freeze_modules_for_eval(model: nn.Module) -> None:
+        """Keep frozen submodules in evaluation mode so their buffers and dropout stay fixed."""
+        for name in getattr(model, "_frozen_module_names", ()):
+            module = getattr(model, name, None)
+            if module is not None:
+                module.eval()
+
+    def _create_training_model(self, strategy_creator, cell_input_shape: tuple) -> nn.Module:
+        """Create the fold model, starting from a pretrained model when given."""
+        self._last_cell_input_shape = tuple(cell_input_shape)
+        pretrained = strategy_creator.get_pretrained_model()
+        if pretrained is None:
+            return create_model(
+                **model_kwargs_from_config(strategy_creator, cell_input_shape),
+                device=self.device,
+            )
+
+        expected = tuple(pretrained.architecture["cell_input_shape"])
+        if tuple(cell_input_shape) != expected:
+            raise ValueError(
+                f"The pretrained model expects cell features of shape {expected}, but this "
+                f"dataset provides {tuple(cell_input_shape)}."
+            )
+        model = build_pretrained_model(pretrained, self.device)
+        model.train()
+        self._apply_finetune_scope(model, str(strategy_creator.finetune_scope))
+        return model
+
     def _create_optimizer(self, model: nn.Module, lr: float, weight_decay: float) -> optim.Optimizer:
         """Create AdamW optimizer, skipping frozen params."""
         encoder_params = []
@@ -756,6 +832,10 @@ class BaseTrainingStrategy(ABC):
         momenta: dict[nn.Module, float | None] = {}
         for module in swa_model.modules():
             if isinstance(module, (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d)):
+                if not any(
+                    param.requires_grad for param in module.parameters(recurse=False)
+                ):
+                    continue
                 module.reset_running_stats()
                 momenta[module] = module.momentum
                 module.momentum = None
@@ -764,6 +844,8 @@ class BaseTrainingStrategy(ABC):
             return
 
         swa_model.train()
+        self._freeze_modules_for_eval(swa_model.module)
+        self._freeze_modules_for_eval(base_model)
         for batch in loader:
             cell_features = batch["cell_features"].to(self.device)
             drug_emb = self._resolve_drug_embedding(batch, base_model)
@@ -965,6 +1047,8 @@ class BaseTrainingStrategy(ABC):
         score_selections: bool,
     ) -> dict:
         """Score the best, selection and SWA checkpoints on the test fold."""
+        self._last_fold_metadata = dict(fold_metadata)
+        self._last_fold_idx = int(fold_idx)
         collect_components = (
             str(getattr(strategy_creator, "response_decomposition", "none"))
             == "dual_view_additive"
@@ -1150,6 +1234,7 @@ class BaseTrainingStrategy(ABC):
             embeddings = model.encode_drugs(unique_smiles, batch_size=cache_batch_size)
         if was_training:
             model.train()
+            self._freeze_modules_for_eval(model)
 
         cache = {
             smi: emb.detach().cpu().to(dtype=torch.float32)
@@ -1210,8 +1295,6 @@ class BaseTrainingStrategy(ABC):
         source_checkpoint_path: str = "",
     ) -> None:
         """Save SWA weights with metadata describing the averaged weights themselves."""
-        # The averaged weights were never validated, so copying the best-validation
-        # checkpoint's epoch and val_* fields here would misreport this checkpoint.
         payload = {
             "model_state_dict": model_state_dict,
             "swa": True,
@@ -1223,6 +1306,66 @@ class BaseTrainingStrategy(ABC):
             "source_checkpoint": str(source_checkpoint_path),
         }
         torch.save(payload, checkpoint_path)
+
+    def _export_model(self, strategy_creator) -> None:
+        """Write the trained run's best checkpoint as a pretrained model directory."""
+        output_dir = getattr(strategy_creator, "export_model", None)
+        if not output_dir:
+            return
+        if int(strategy_creator.n_splits) > 1:
+            raise ValueError(
+                f"--export_model trained {strategy_creator.n_splits} folds, and picking "
+                "one of them would be arbitrary. Export from a single training run "
+                "(--n_splits 1)."
+            )
+
+        dataset_strategy = strategy_creator.dataset_strategy
+        stats = getattr(dataset_strategy, "cell_feature_stats", None)
+        if stats is None:
+            raise ValueError(
+                "The dataset strategy recorded no cell feature statistics, so a pretrained model "
+                "cannot be written."
+            )
+        pretrained = strategy_creator.get_pretrained_model()
+        if pretrained is None:
+            architecture = model_kwargs_from_config(
+                strategy_creator, self._last_cell_input_shape
+            )
+            gene_axis = load_gene_axis(dataset_strategy.data_path)
+            selformer_source = DIR_PRETRAINED_SELFORMER
+        else:
+            architecture = dict(pretrained.architecture)
+            gene_axis = pretrained.gene_axis
+            selformer_source = pretrained.tokenizer_dir or DIR_PRETRAINED_SELFORMER
+
+        checkpoint_path = self._get_checkpoint_path(strategy_creator, self._last_fold_idx)
+        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+        metadata = self._last_fold_metadata
+        save_pretrained_model(
+            output_dir,
+            state_dict=checkpoint["model_state_dict"],
+            architecture=architecture,
+            gene_axis=gene_axis,
+            omics_mask=[float(value) for value in str(strategy_creator.omics_mask).split(",")],
+            cell_feature_mean=stats[0],
+            cell_feature_std=stats[1],
+            target_transform=str(metadata.get("target_transform", "none")),
+            target_mean=float(metadata.get("target_mean", 0.0)),
+            provenance={
+                "run_id": self._run_id,
+                "data_source": str(strategy_creator.data_source),
+                "split_type": str(strategy_creator.split_type),
+                "partition_seed": int(strategy_creator.random_state),
+                "fold": int(self._last_fold_idx),
+                "source_checkpoint": str(checkpoint_path),
+                "epoch": int(checkpoint.get("epoch", 0)),
+                "pretrained_model": str(getattr(strategy_creator, "pretrained_model", "") or ""),
+                "finetune_scope": (
+                    str(strategy_creator.finetune_scope) if pretrained is not None else ""
+                ),
+            },
+            selformer_source=selformer_source,
+        )
 
     @staticmethod
     def _apply_target_inverse_transform(
@@ -1250,8 +1393,6 @@ class BaseTrainingStrategy(ABC):
         cv_std: dict[str, float] = {}
         cv_n_folds: dict[str, int] = {}
         fold_count = len(all_fold_results)
-        # A metric can be absent from some folds, for instance the swa_* keys when a fold
-        # stopped before averaging began; taking the keys from one fold would hide it.
         keys = dict.fromkeys(key for result in all_fold_results for key in result)
         for key in keys:
             values = [
@@ -1482,6 +1623,7 @@ class BaseTrainingStrategy(ABC):
             )
             start_time = time.time()
             model.train()
+            self._freeze_modules_for_eval(model)
 
             train_loss_total = 0.0
             huber_total = 0.0
