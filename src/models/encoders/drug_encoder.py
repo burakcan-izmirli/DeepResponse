@@ -23,6 +23,7 @@ class DrugEncoder(nn.Module):
         embed_dim: int = 256,
         projection_hidden: int = 512,
         projection_dropout: float = 0.1,
+        load_pretrained_weights: bool = True,
     ):
         super().__init__()
         self.pooling = pooling
@@ -35,7 +36,10 @@ class DrugEncoder(nn.Module):
 
         config = RobertaConfig.from_pretrained(model_path)
         config.output_hidden_states = True
-        self.backbone = RobertaModel.from_pretrained(model_path, config=config)
+        if load_pretrained_weights:
+            self.backbone = RobertaModel.from_pretrained(model_path, config=config)
+        else:
+            self.backbone = RobertaModel(config)
 
         self._configure_trainable_layers(trainable_layers)
 
