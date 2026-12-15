@@ -17,6 +17,8 @@ import torch.nn as nn
 from config.constants import PROJECT_ROOT
 from dataset_creator.common.common_dataset_creator import BaseDatasetCreator
 from src.dataset.base_dataset_strategy import (
+    CELL_FEATURES_FILENAME,
+    GENE_AXIS_FILENAME,
     OMICS_ORDER,
     load_omics_features,
     normalize_cell_features,
@@ -28,7 +30,12 @@ from src.inference.checkpoints import (
     file_sha256,
     load_checkpoint_weights,
 )
-from src.models.pretrained_model import PretrainedModel, build_pretrained_model
+from src.models.pretrained_model import (
+    MODEL_FILENAME,
+    PretrainedModel,
+    build_pretrained_model,
+    load_pretrained_model,
+)
 from src.strategy_resolver import StrategyResolver
 from src.training.base_training_strategy import BaseTrainingStrategy
 
@@ -52,6 +59,7 @@ normalize_smiles_text = BaseDatasetCreator.normalize_smiles_text
 _MAPPING_CSV_PATH = PROJECT_ROOT / "dataset_creator" / "common" / "curation" / "reference_cell_line_list.csv"
 
 _FOLD_ITERATORS = {
+    "random": "_iter_kfold_splits",
     "drug_stratified": "_iter_drug_kfold_splits",
     "cell_stratified": "_iter_cell_kfold_splits",
     "drug_cell_stratified": "_iter_drug_cell_kfold_splits",
@@ -81,8 +89,14 @@ def build_dataset_strategy(config: SimpleNamespace):
 def statistics_cache_key(config: SimpleNamespace, strategy) -> dict:
     """Describe every input that determines the per-fold cell statistics of a run."""
     processed_dir = Path(strategy.data_path).parent
+    paths = [Path(strategy.data_path), processed_dir / CELL_FEATURES_FILENAME]
     inputs = {}
-    for path in (Path(strategy.data_path), processed_dir / "cell_line_features.npz"):
+    if getattr(config, "pretrained_model", None):
+        model = Path(config.pretrained_model)
+        inputs["pretrained_model"] = file_sha256(model / MODEL_FILENAME if model.is_dir() else model)
+        paths.append(processed_dir / GENE_AXIS_FILENAME)
+        paths.extend(processed_dir / f"{name}.csv" for name in OMICS_ORDER)
+    for path in paths:
         inputs[path.name] = file_sha256(path) if path.exists() else "missing"
     return {
         "data_source": str(config.data_source),
@@ -103,7 +117,7 @@ def statistics_cache_key(config: SimpleNamespace, strategy) -> dict:
 def fold_cell_feature_statistics(
     config: SimpleNamespace,
     cache_dir: Path | None = None,
-) -> tuple[object, list[tuple[np.ndarray, np.ndarray]]]:
+) -> tuple[object, list[dict]]:
     """Replay a run's partition to recover the per-fold training-cell mean and standard deviation."""
     strategy = build_dataset_strategy(config)
     random_state = int(config.random_state)
@@ -148,12 +162,15 @@ def fold_cell_feature_statistics(
     iterate_folds = getattr(strategy, _FOLD_ITERATORS[str(config.split_type)])
 
     statistics = []
-    for fold in iterate_folds(dataset_df, random_state):
-        fold_idx, x_train = fold[0], fold[2]
-        x_val, x_test, y_train, y_val, y_test = fold[3], fold[4], fold[5], fold[6], fold[7]
-        train_df = dataset_df.loc[x_train.index]
-        _, train_cell_features = strategy.create_drug_cell_dataset(train_df)
-        mean, std = strategy._compute_cell_feature_stats(train_cell_features)
+    random_split = config.split_type == "random"
+    if random_split:
+        _, all_cells = strategy.create_drug_cell_dataset(dataset_df)
+    for fold_idx, _, x_train, x_val, x_test, y_train, y_val, y_test in iterate_folds(dataset_df, random_state):
+        if random_split:
+            mean, std = strategy._compute_cell_feature_stats(all_cells, x_train["cell_line_name"])
+        else:
+            _, train_cells = strategy.create_drug_cell_dataset(dataset_df.loc[x_train.index])
+            mean, std = strategy._compute_cell_feature_stats(train_cells)
         *_, transform_metadata = strategy._maybe_apply_target_transform(
             x_train, y_train, x_val, y_val, x_test, y_test
         )
@@ -233,10 +250,7 @@ def resolve_cell_ids(
 
 def dataset_cell_feature_path(config: SimpleNamespace) -> Path:
     """Return the processed cell-feature archive of a run's data source."""
-    return (
-        PROJECT_ROOT / "dataset_creator" / str(config.data_source).lower()
-        / "processed" / "cell_line_features.npz"
-    )
+    return StrategyResolver(config).get_data_dir() / CELL_FEATURES_FILENAME
 
 
 def available_cell_ids(
@@ -244,8 +258,11 @@ def available_cell_ids(
     extra_feature_paths: list[Path | str] | None = None,
 ) -> list[str]:
     """List every cell line that has omics features, for predicting on all of them."""
-    cell_ids: list[str] = []
-    for path in [dataset_cell_feature_path(config), *(Path(p) for p in (extra_feature_paths or []))]:
+    override = StrategyResolver(config).get_cell_feature_overrides().get("cell_features_override")
+    cell_ids = list(override or {})
+    paths = [] if override is not None else [dataset_cell_feature_path(config)]
+    paths.extend(Path(p) for p in (extra_feature_paths or []))
+    for path in paths:
         if not path.exists():
             logger.warning("Cell feature file not found: %s", path)
             continue
@@ -254,7 +271,7 @@ def available_cell_ids(
     unique = list(dict.fromkeys(cell_ids))
     if not unique:
         raise KeyError(f"No cell lines with omics features for data source {config.data_source!r}.")
-    logger.info("Selected all %d cell lines that have omics features", len(unique))
+    logger.info("Found %d cell lines that have omics features", len(unique))
     return unique
 
 
@@ -284,17 +301,30 @@ def _gene_axis_mismatch(path: Path, file_axis: list[str], reference_axis: list[s
     )
 
 
+def _merge_cell(features: dict[str, np.ndarray], cell: str, matrix: np.ndarray) -> None:
+    """Override only the finite values of a cell, retaining its other measurements."""
+    if cell in features:
+        if matrix.shape != features[cell].shape:
+            raise ValueError(f"Feature sources disagree on the number of genes for {cell}.")
+        matrix = np.where(np.isfinite(matrix), matrix, features[cell])
+    features[cell] = matrix
+
+
 def load_cell_features(
     config: SimpleNamespace,
     cell_ids: list[str],
     extra_feature_paths: list[Path | str] | None = None,
+    override: dict[str, np.ndarray] | None = None,
 ) -> dict[str, np.ndarray]:
     """Collect untransformed omics features for the requested cell lines."""
     training_path = dataset_cell_feature_path(config)
-    paths = [training_path]
+    paths = [training_path] if override is None else []
     paths.extend(Path(path) for path in (extra_feature_paths or []))
 
-    reference_axis = _training_gene_axis(training_path)
+    if override is None:
+        reference_axis = _training_gene_axis(training_path)
+    elif paths:
+        reference_axis = load_pretrained_model(config.pretrained_model).gene_axis
     features: dict[str, np.ndarray] = {}
     for path in paths:
         if not path.exists():
@@ -328,8 +358,12 @@ def load_cell_features(
                         "%s stores no __gene_axis__; the gene order of %s is assumed to match "
                         "the training data.", path, cell_id,
                     )
-                features[cell_id] = array
+                _merge_cell(features, cell_id, array)
 
+    if override is not None:
+        for cell_id in cell_ids:
+            if cell_id in override:
+                _merge_cell(features, cell_id, override[cell_id])
     missing = [cell_id for cell_id in cell_ids if cell_id not in features]
     if missing:
         raise KeyError(f"No omics features for {missing}; add a file with --extra-cell-features.")
@@ -361,8 +395,9 @@ def load_compound_library(
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Read a compound library CSV, returning its canonicalised compounds and the rejected rows."""
     library = pd.read_csv(path)
-    if smiles_column not in library.columns:
-        raise KeyError(f"{path} has no column {smiles_column!r}; columns are {list(library.columns)}.")
+    for column in (smiles_column, id_column, name_column):
+        if column is not None and column not in library.columns:
+            raise KeyError(f"{path} has no column {column!r}; columns are {list(library.columns)}.")
     library = library.rename(columns={smiles_column: "smiles"})
     if id_column:
         library = library.rename(columns={id_column: "compound_id"})
@@ -525,7 +560,7 @@ def predict_with_run(
     strategy, statistics = fold_cell_feature_statistics(config, cache_dir=cache_dir)
 
     cell_ids = [depmap_id for _display, depmap_id in cells]
-    raw_features = load_cell_features(config, cell_ids, extra_feature_paths)
+    raw_features = load_cell_features(config, cell_ids, extra_feature_paths, strategy.cell_features_override)
     n_genes = int(next(iter(raw_features.values())).shape[-1])
     model = build_model(config, (4, n_genes), device)
     smiles = library["smiles"].astype(str).tolist()
@@ -647,7 +682,7 @@ def pretrained_cell_features(
                     f"{key} in {path} has shape {array.shape}, but the model was trained on "
                     f"{pretrained.cell_feature_mean.shape}."
                 )
-            features[str(key)] = array
+            _merge_cell(features, str(key), array)
 
     mask = pretrained.omics_mask if omics_mask is None else omics_mask
     if omics_dir is not None:
@@ -661,7 +696,8 @@ def pretrained_cell_features(
                     if value != 0.0
                 )
             )
-        features.update(supplied)
+        for cell, matrix in supplied.items():
+            _merge_cell(features, cell, matrix)
     if not features:
         raise ValueError(
             "Give the cell lines' omics with --omics-dir or --extra-cell-features."
