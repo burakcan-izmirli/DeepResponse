@@ -5,6 +5,7 @@ import concurrent.futures
 import logging
 import os
 from abc import ABC, abstractmethod
+from functools import lru_cache
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
@@ -53,6 +54,11 @@ def parse_omics_mask(omics_mask: str) -> List[int]:
 
 def _read_omics_table(path: str, gene_axis: List[str]) -> Tuple[pd.DataFrame, List[str]]:
     """Read one omics CSV of cell line rows and gene columns onto *gene_axis*."""
+    # pandas otherwise renames repeated headers, e.g. GENE to GENE.1.
+    header = pd.read_csv(path, header=None, nrows=1, dtype=str, keep_default_na=False).iloc[0]
+    if header.duplicated().any():
+        repeated = header[header.duplicated()].unique()[:5]
+        raise ValueError(f"{path} contains duplicate column names: {', '.join(repeated)}")
     table = pd.read_csv(path)
     if table.empty or table.shape[1] < 2:
         raise ValueError(f"{path} must have a cell line column followed by one column per gene.")
@@ -100,7 +106,7 @@ def load_omics_features(
         if channel not in present:
             logging.warning(
                 "The omics mask activates %s but %s is absent; the channel takes the training "
-                "mean, which is zero on the standardised scale the model reads.",
+                "mean unless supplied by another feature source.",
                 OMICS_ORDER[channel], paths[channel],
             )
 
@@ -203,8 +209,10 @@ class DrugCellResponseDataset(Dataset):
         cached_drug_embeddings: Optional[Dict[str, torch.Tensor]] = None,
         pathway_features: Optional[np.ndarray] = None,
         target_aux_features: Optional[np.ndarray] = None,
+        cell_indices: Optional[np.ndarray] = None,
     ):
         self.smiles = smiles
+        self.cell_indices = cell_indices
         self.cell_features = torch.as_tensor(
             np.asarray(cell_features, dtype=np.float32), dtype=torch.float32
         )
@@ -259,7 +267,7 @@ class DrugCellResponseDataset(Dataset):
 
         result = {
             "smiles": str(smiles),
-            "cell_features": self.cell_features[idx],
+            "cell_features": self.cell_features[idx if self.cell_indices is None else self.cell_indices[idx]],
             "response": self.targets[idx],
         }
 
@@ -393,6 +401,20 @@ class BaseDatasetStrategy(ABC):
         if "drug_id" in dataset_df.columns:
             keep.append("drug_id")
         return dataset_df[keep].copy()
+
+    def _build_xy_triplet(
+        self,
+        train_df: pd.DataFrame,
+        val_df: pd.DataFrame,
+        test_df: pd.DataFrame,
+    ) -> Tuple[pd.DataFrame, ...]:
+        x_train = self._select_model_inputs(train_df)
+        y_train = train_df[["pic50"]]
+        x_val = self._select_model_inputs(val_df)
+        y_val = val_df[["pic50"]]
+        x_test = self._select_model_inputs(test_df)
+        y_test = test_df[["pic50"]]
+        return x_train, x_val, x_test, y_train, y_val, y_test
 
     def _load_pathway_target_features(
         self, data_path: str
@@ -550,6 +572,20 @@ class BaseDatasetStrategy(ABC):
 
     def _read_dataset(self, path: str) -> pd.DataFrame:
         dataset_df = pd.read_csv(path)
+        required = {"drug_name", "smiles", "cell_line_name", "pic50"}
+        missing = required.difference(dataset_df.columns)
+        if missing:
+            raise ValueError(f"{path} is missing required columns: {sorted(missing)}")
+        for column in ("drug_name", "smiles", "cell_line_name"):
+            if dataset_df[column].fillna("").astype(str).str.strip().eq("").any():
+                raise ValueError(f"{path} contains a missing or empty {column}.")
+        if not np.isfinite(pd.to_numeric(dataset_df["pic50"], errors="coerce")).all():
+            raise ValueError(f"{path} contains a missing or non-finite pic50 value.")
+        identities = self._get_drug_identity_series(dataset_df)
+        counts = identities.groupby(dataset_df["drug_name"]).nunique()
+        conflicts = counts[counts > 1].index.tolist()
+        if conflicts:
+            raise ValueError(f"{path} maps drug names to multiple structures: {conflicts[:5]}")
         if "cell_line_features" not in dataset_df.columns:
             dataset_df = self._attach_cell_features(dataset_df, os.path.dirname(path))
         if dataset_df.empty:
@@ -624,32 +660,20 @@ class BaseDatasetStrategy(ABC):
         return self._map_feature_lookup(cell_features_lookup, transform)
 
     @staticmethod
-    def _normalize_smiles_for_identity(smiles_value: object) -> Optional[str]:
-        if pd.isna(smiles_value):
-            return None
+    @lru_cache(maxsize=4096)
+    def _normalize_smiles_for_identity(smiles_value: object) -> str:
         text = str(smiles_value).strip()
-        if not text or text.lower() in {"nan", "none"}:
-            return None
-        try:
-            mol = Chem.MolFromSmiles(text)
-        except Exception:
-            mol = None
-        if mol is not None:
-            try:
-                return Chem.MolToSmiles(mol, isomericSmiles=True, canonical=True)
-            except Exception:
-                pass
-        return text
+        mol = Chem.MolFromSmiles(text)
+        if mol is None or not mol.GetNumAtoms():
+            raise ValueError(f"Invalid SMILES in response data: {smiles_value!r}")
+        return Chem.MolToSmiles(mol, isomericSmiles=True, canonical=True)
 
     def _get_drug_identity_series(self, dataset_df: pd.DataFrame) -> pd.Series:
-        drug_name_identity = dataset_df["drug_name"].astype(str)
         if "smiles" not in dataset_df.columns:
-            return drug_name_identity
-
-        smiles_identity = dataset_df["smiles"].apply(
-            self._normalize_smiles_for_identity
-        )
-        return smiles_identity.fillna(drug_name_identity).astype(str)
+            return dataset_df["drug_name"].astype(str)
+        smiles = dataset_df["smiles"]
+        identities = {value: self._normalize_smiles_for_identity(value) for value in smiles.unique()}
+        return smiles.map(identities)
 
     def _with_drug_identity(self, dataset_df: pd.DataFrame) -> pd.DataFrame:
         out_df = dataset_df.copy()
@@ -666,9 +690,9 @@ class BaseDatasetStrategy(ABC):
 
     @staticmethod
     def _smiles_kgram_tokens(smiles: object, k: int = 3) -> set[str]:
-        text = BaseDatasetStrategy._normalize_smiles_for_identity(smiles)
-        if text is None:
+        if smiles is None:
             return set()
+        text = BaseDatasetStrategy._normalize_smiles_for_identity(smiles)
         if len(text) <= k:
             return {text}
         return {text[idx : idx + k] for idx in range(len(text) - k + 1)}
@@ -676,30 +700,7 @@ class BaseDatasetStrategy(ABC):
     def _build_identity_smiles_lookup(self, dataset_df: pd.DataFrame) -> Dict[str, str]:
         if "smiles" not in dataset_df.columns:
             return {}
-        with_identity = self._with_drug_identity(dataset_df)
-        smiles_df = with_identity[["drug_identity", "smiles"]].copy()
-        smiles_df["smiles_norm"] = smiles_df["smiles"].apply(
-            self._normalize_smiles_for_identity
-        )
-        smiles_df = smiles_df.dropna(subset=["smiles_norm"])
-        if smiles_df.empty:
-            return {}
-
-        counts = (
-            smiles_df.groupby(["drug_identity", "smiles_norm"])
-            .size()
-            .reset_index(name="count")
-            .sort_values(
-                ["drug_identity", "count", "smiles_norm"], ascending=[True, False, True]
-            )
-        )
-        top_smiles = counts.drop_duplicates(subset=["drug_identity"], keep="first")
-        return dict(
-            zip(
-                top_smiles["drug_identity"].astype(str),
-                top_smiles["smiles_norm"].astype(str),
-            )
-        )
+        return {key: key for key in self._get_drug_identity_series(dataset_df).unique()}
 
     def _compute_identity_hardness_scores(
         self,
@@ -1432,9 +1433,8 @@ class BaseDatasetStrategy(ABC):
                 f"normalization cannot run on {len(x_data_filtered)}."
             )
 
-        cell_features = np.array(
-            x_data_filtered["cell_line_name"].map(cell_features_lookup).tolist()
-        )
+        cell_indices, cells = pd.factorize(x_data_filtered["cell_line_name"], sort=False)
+        cell_features = np.stack([cell_features_lookup[cell] for cell in cells])
         drug_smiles = np.array(
             x_data_filtered["drug_name"].map(drug_smiles_lookup).tolist()
         )
@@ -1451,6 +1451,7 @@ class BaseDatasetStrategy(ABC):
         dataset = DrugCellResponseDataset(
             smiles=drug_smiles,
             cell_features=cell_features,
+            cell_indices=cell_indices,
             targets=targets,
             sample_weights=sample_weights_filtered,
             group_ids=group_ids_filtered,

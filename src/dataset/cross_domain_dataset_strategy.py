@@ -117,8 +117,9 @@ class CrossDomainDatasetStrategy(BaseDatasetStrategy):
             len(train_axis),
             len(eval_axis),
         )
+        gene_axis = [train_by_key[k] for k in shared_keys]
         cell_features_lookup = self._align_cell_feature_lookup(
-            cell_features_lookup, train_axis, [train_by_key[k] for k in shared_keys]
+            cell_features_lookup, train_axis, gene_axis
         )
         eval_cell_features_lookup = self._align_cell_feature_lookup(
             eval_cell_features_lookup, eval_axis, [eval_by_key[k] for k in shared_keys]
@@ -134,7 +135,7 @@ class CrossDomainDatasetStrategy(BaseDatasetStrategy):
             dataset, evaluation_dataset, random_state
         )
         y_test_actual = y_test.copy()
-        fold_metadata = {"fold_idx": 1, "n_splits": 1}
+        fold_metadata = {"fold_idx": 1, "n_splits": 1, "gene_axis": gene_axis}
 
         y_train, y_val, y_test, transform_metadata = self._maybe_apply_target_transform(
             x_train,
