@@ -13,6 +13,7 @@ SPLIT_TYPES: Set[str] = {
     "drug_cell_stratified",
     "cross_domain",
 }
+DRUG_MEAN_SHRINKAGE_SPLITS: Set[str] = {"random", "cell_stratified"}
 ENCODER_POOLING_CHOICES: Set[str] = {
     "mean",
     "cls",

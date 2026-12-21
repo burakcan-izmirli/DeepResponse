@@ -58,7 +58,7 @@ class DefaultConfig:
     drug_correlation_loss_weight: float = 0.0
     cell_aux_loss_weight: float = 0.0
     checkpoint_metric: str = "val_loss"
-    hard_validation: bool = True
+    hard_validation: bool = False
     ood_weighting: bool = True
     residual_target: bool = False
     ranking_group_mode: str = "auto"
@@ -69,6 +69,8 @@ class DefaultConfig:
 
     swa_start_pct: float = 0.5
     swa_lr: float = 1e-5
+
+    drug_mean_shrinkage: Optional[bool] = None
 
     omics_mask: str = "1,1,1,1"
 

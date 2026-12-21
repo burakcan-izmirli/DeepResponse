@@ -23,17 +23,6 @@ DeepResponse implements a hybrid architecture consisting of:
 <img width="3959" height="1856" alt="deep_response_architecture" src="https://github.com/user-attachments/assets/e1fbd87b-8718-45c7-a2aa-8c25cd9c07ac" />
 
 
-## Results
-
-All methods were retrained on DepMap (58,668 drug-cell pairs, 212 drugs, 333 cell lines; five-fold cross-validation). In the matched unseen-drug benchmark (three drug partitions, two initializations each), DeepResponse had the lowest mean RMSE and the highest mean per-cell Spearman correlation; the differences to the strongest comparators were not significant after Holm correction.
-
-| Method | RMSE ↓ | Per-cell SCC ↑ |
-|---|---|---|
-| **DeepResponse** | **1.133** | **0.208** |
-| DRPreter | 1.147 | 0.183 |
-| Hi-GeoMVP | 1.150 | 0.158 |
-| GraphDRP | 1.194 | 0.128 |
-
 ## Installation
 
 1. `Anaconda` or `Miniconda` is recommended. DeepResponse is tested on Linux.
@@ -180,13 +169,55 @@ Checkpoints and per-sample test predictions are written to `checkpoints/<run>/` 
 | `--ranking_group_mode` | `auto` | Ranking group (`auto`, `cell`, `drug`) |
 | `--modality_dropout_drug` | `0.0` | Drug embedding dropout probability |
 | `--modality_dropout_cell` | `0.0` | Cell embedding dropout probability |
-| `--hard_validation` | `True` | Similarity-aware hard validation split |
+| `--hard_validation` | `False` | Similarity-aware hard validation split, used by `drug_stratified` |
 | `--ood_weighting` | `True` | Rare-drug + OOD sample weighting |
 | `--residual_target` | `False` | Train on residual `y - mean(y_train)` |
 | `--checkpoint_metric` | `val_loss` | Metric for best model selection |
 | `--unfreeze_epoch` | `-1` | Epoch to unfreeze encoder (`-1`=disabled) |
 | `--unfreeze_layers` | `12` | Layers to unfreeze at `unfreeze_epoch` |
 | `--unfreeze_lr_factor` | `0.1` | LR multiplier after unfreezing |
+| `--drug_mean_shrinkage` | per split | Choose a per-fold prediction calibration on validation and store it |
+
+#### Drug-Mean Shrinkage
+
+Drug-mean shrinkage adds one step after a fold has finished training. Each prediction is pulled
+towards the mean response of its own drug over that fold's training rows,
+
+```
+prediction = train_drug_mean + alpha * (prediction - train_drug_mean)
+```
+
+and the strength `alpha` is chosen for the fold over `[0, 1]` in steps of `0.01`, on the validation
+rows alone. The candidates are the best validation checkpoint and, where the run produced one, the
+SWA average, each with and without shrinkage. The candidate with the lowest validation RMSE wins,
+and ties go to the unshrunk native checkpoint. Test data takes no part in the choice.
+
+Training itself is untouched: the loss, the optimizer, early stopping and checkpoint selection run
+exactly as they do without the option, and the native and SWA test metrics are reported unchanged
+beside the new ones. Each fold writes `results/<fold>/drug_mean_shrinkage.json` with its alpha, the
+scored candidates and the training drug means, and a separate test scoring of the winning candidate
+under `results/<fold>/validation_selected/`. There is no global-mean or nearest-neighbour fallback.
+
+A drug the fold never trained on has no training mean to shrink towards, so the shrinkage step
+leaves its prediction untouched at any alpha. On splits that hold out whole drugs —
+`drug_stratified` and `drug_cell_stratified` — the calibration therefore changes nothing on its own.
+The prediction can still differ, because the winning candidate may be the SWA average rather than
+the native checkpoint, and different weights give different predictions for seen and unseen drugs
+alike. The native channel of such a run is unchanged in every case.
+
+The step is therefore on by default where it has something to calibrate and off where it has not:
+
+| Split | Default |
+|---|---|
+| `random` | on |
+| `cell_stratified` | on |
+| `drug_stratified` | off |
+| `drug_cell_stratified` | off |
+| `cross_domain` | off |
+
+`--drug_mean_shrinkage true` and `--drug_mean_shrinkage false` override that for any split.
+`--training_mode full` holds out no validation rows, so the step is off there whatever is asked,
+with a warning when it was asked for explicitly.
 
 #### Comet ML Integration
 
@@ -230,6 +261,11 @@ Export writes the checkpoint the run selected — the best validation checkpoint
 under `--training_mode full` — and records the training mode, the number of training samples, the
 seed, the epoch count and the selection rule in the model's provenance. It requires `--n_splits 1`;
 with cross-validation the choice of fold would be arbitrary, so it is rejected.
+
+When the run was trained with drug-mean shrinkage, export writes the checkpoint that won on
+validation — the native one or the SWA average — together with that candidate's alpha and training
+drug means, and the provenance names the weights actually written. Inference applies that stored
+calibration without being asked to.
 
 ### Inference
 
@@ -277,8 +313,38 @@ python inference.py --run-dir checkpoints/depmap_drug_stratified_stl0_<timestamp
 
 `--run-dir` can be repeated to ensemble several runs, and a run's training arguments are read from
 the matching `logs/*_pid<pid>_results.json` unless `--run-config` names another file. Without
-`--checkpoint` every `fold*.pt` of the directory is used, and predictions are averaged across
+`--checkpoint` every fold of the directory is used, and predictions are averaged across
 checkpoints.
+
+Asked for nothing further, inference predicts a run the way that run's own training decided. A run
+trained with drug-mean shrinkage is predicted with the checkpoint each fold chose on validation and
+with that fold's alpha, and a run or model without a stored calibration is predicted raw from its
+`fold<n>.pt` checkpoints, exactly as before this option existed.
+
+`--checkpoint-channel` names the channel instead: `native` takes `fold<n>.pt`, `swa` takes
+`fold<n>_swa.pt`, and `validation_selected` takes whichever of the two that fold chose. A fold with
+no SWA file is never dropped quietly from the ensemble, and neither is a fold whose validation
+choice was not recorded — the run is rejected instead. `--checkpoint` names the files themselves
+and cannot be combined with `--checkpoint-channel`, since each named file already is a channel.
+
+`--shrinkage false` turns the calibration off, and `--shrinkage` turns it on for a run or model that
+carries one. The alpha applied always belongs to the weights in use: the native alpha to
+`fold<n>.pt`, the SWA alpha to `fold<n>_swa.pt`, and the winning candidate's alpha under
+`validation_selected`. It is applied after the target transform is inverted and before the folds are
+averaged, so each fold contributes its own alpha and its own training drug means, and compounds no
+fold trained on keep their raw prediction. `--shrinkage` on a run or model that stored no
+calibration is an error rather than a silent no-op, and so is a run whose folds disagree about
+whether they have one.
+
+`provenance_<tag>.json` records the channel, the alpha and the shrinkage state of every checkpoint
+that contributed, so a prediction table can be traced back to the weights behind it.
+
+```bash
+# Raw native predictions from a run trained with shrinkage
+python inference.py --run-dir checkpoints/depmap_random_stl0_<timestamp>_pid<pid> \
+  --checkpoint-channel native --shrinkage false \
+  --library compounds.csv --cell-lines all --output-dir predictions/
+```
 
 A configuration file lists the compounds and, optionally, the cell lines; `id` is optional and
 `cell_lines` also accepts `"all"`:
@@ -338,6 +404,12 @@ python deep_response.py \
 `--training_mode` applies to fine-tuning as well: `validation` fine-tunes on ~90% of the user's
 data and keeps a validation split for checkpoint selection, and `full` fine-tunes on all of it for
 a fixed number of epochs. The pretrained normalization statistics are reused in every mode.
+
+A parent model's drug-mean calibration is never carried over. Its alpha and drug means were fitted
+on the parent's validation rows and training drugs, and fine-tuning changes both the weights and the
+cohort they would have to describe. Fine-tuning on `random` or `cell_stratified` fits a new one on
+the run's own validation rows, and `--drug_mean_shrinkage true` asks for one on any split. Without
+one the exported model carries no calibration and is predicted raw.
 
 Under the `full` scope, the SELFormer backbone follows the `--trainable_encoder_layers` setting the
 model was pretrained with: a model pretrained with `0` keeps its backbone frozen, and only the drug

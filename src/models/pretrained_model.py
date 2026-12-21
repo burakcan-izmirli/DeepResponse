@@ -82,6 +82,7 @@ class PretrainedModel:
     cell_feature_std: np.ndarray
     target_transform: str
     target_mean: float
+    drug_mean_shrinkage: dict
     provenance: dict
     state_dict: dict
     directory: Path
@@ -111,6 +112,7 @@ def save_pretrained_model(
     cell_feature_std: np.ndarray,
     target_transform: str = "none",
     target_mean: float = 0.0,
+    drug_mean_shrinkage: dict | None = None,
     provenance: dict | None = None,
     selformer_source: Path | str = DIR_PRETRAINED_SELFORMER,
 ) -> Path:
@@ -144,6 +146,7 @@ def save_pretrained_model(
         "cell_feature_std": std,
         "target_transform": str(target_transform),
         "target_mean": float(target_mean),
+        "drug_mean_shrinkage": dict(drug_mean_shrinkage or {}),
         "provenance": dict(provenance or {}),
     }
     output_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -197,6 +200,7 @@ def load_pretrained_model(path: Path | str) -> PretrainedModel:
         cell_feature_std=np.asarray(payload["cell_feature_std"], dtype=np.float32),
         target_transform=str(payload.get("target_transform", "none")),
         target_mean=float(payload.get("target_mean", 0.0)),
+        drug_mean_shrinkage=dict(payload.get("drug_mean_shrinkage") or {}),
         provenance=dict(payload.get("provenance", {})),
         state_dict=payload["model_state_dict"],
         directory=directory,

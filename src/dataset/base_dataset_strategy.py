@@ -304,7 +304,7 @@ class BaseDatasetStrategy(ABC):
         self,
         data_path,
         evaluation_data_path=None,
-        hard_validation=True,
+        hard_validation=False,
         ood_weighting=True,
         residual_target=False,
         n_splits=1,

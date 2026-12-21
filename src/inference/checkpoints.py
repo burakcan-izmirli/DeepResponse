@@ -19,6 +19,9 @@ from src.models import create_model, model_kwargs_from_config
 logger = logging.getLogger(__name__)
 
 _FOLD_PATTERN = re.compile(r"fold(\d+)\.pt$")
+_SWA_PATTERN = re.compile(r"fold(\d+)_swa\.pt$")
+SHRINKAGE_FILENAME = "drug_mean_shrinkage.json"
+CHECKPOINT_CHANNELS = ("native", "swa", "validation_selected")
 
 
 def file_sha256(path: Path | str) -> str:
@@ -72,16 +75,106 @@ def load_run_config(config_path: Path | str) -> SimpleNamespace:
     return SimpleNamespace(**args)
 
 
-def discover_fold_checkpoints(run_dir: Path | str) -> list[tuple[int, Path]]:
-    """List (fold index, path) pairs of the native per-fold checkpoints of a run."""
-    found = []
-    for path in sorted(Path(run_dir).glob("fold*.pt")):
-        match = _FOLD_PATTERN.search(path.name)
-        if match:
-            found.append((int(match.group(1)), path))
-    if not found:
+def fold_shrinkage_record(run_dir: Path | str, fold_idx: int) -> dict | None:
+    """Read what a run stored about one fold's shrinkage, or None when it stored nothing."""
+    path = Path(run_dir) / "results" / str(fold_idx) / SHRINKAGE_FILENAME
+    if not path.is_file():
+        return None
+    return json.loads(path.read_text())
+
+
+def fold_checkpoints(run_dir: Path | str) -> dict[str, dict[int, Path]]:
+    """Every per-fold checkpoint of a run, as a mapping of channel to fold index and path."""
+    run_dir = Path(run_dir)
+    found: dict[str, dict[int, Path]] = {"native": {}, "swa": {}}
+    for path in sorted(run_dir.glob("fold*.pt")):
+        if match := _FOLD_PATTERN.search(path.name):
+            found["native"][int(match.group(1))] = path
+        elif match := _SWA_PATTERN.search(path.name):
+            found["swa"][int(match.group(1))] = path
+    if not found["native"]:
         raise FileNotFoundError(f"No fold*.pt checkpoints under {run_dir}")
-    return sorted(found)
+    return found
+
+
+def channel_of_checkpoint(path: Path | str) -> str:
+    """Which channel a checkpoint file belongs to, by the name the training run gave it."""
+    name = Path(path).name
+    if _SWA_PATTERN.search(name):
+        return "swa"
+    if _FOLD_PATTERN.search(name):
+        return "native"
+    raise ValueError(f"{name} is not a fold<n>.pt or fold<n>_swa.pt checkpoint.")
+
+
+def resolve_checkpoint_channel(run_dir: Path | str) -> str:
+    """Which channel a run is predicted with when the caller asked for none."""
+    folds = sorted(fold_checkpoints(run_dir)["native"])
+    records = [fold_shrinkage_record(run_dir, fold_idx) is not None for fold_idx in folds]
+    if all(records):
+        return "validation_selected"
+    if any(records):
+        covered = [fold for fold, has in zip(folds, records) if has]
+        raise FileNotFoundError(
+            f"Only folds {covered} of {run_dir} carry {SHRINKAGE_FILENAME}, so the run has no "
+            "single prediction method. Name one with --checkpoint-channel."
+        )
+    return "native"
+
+
+def discover_fold_checkpoints(
+    run_dir: Path | str,
+    channel: str = "native",
+) -> list[tuple[int, Path]]:
+    """List (fold index, path) pairs of a run's per-fold checkpoints on one channel."""
+    if channel not in CHECKPOINT_CHANNELS:
+        raise ValueError(f"Unknown checkpoint channel {channel!r}, expected one of {CHECKPOINT_CHANNELS}.")
+    run_dir = Path(run_dir)
+    found = fold_checkpoints(run_dir)
+    native, swa = found["native"], found["swa"]
+
+    if channel == "native":
+        return sorted(native.items())
+    if channel == "swa":
+        if not swa:
+            raise FileNotFoundError(
+                f"No fold*_swa.pt checkpoints under {run_dir}. SWA averaging starts half way "
+                "through the epoch budget, so a run that stopped earlier has none."
+            )
+        if missing := sorted(set(native) - set(swa)):
+            raise FileNotFoundError(
+                f"Folds {missing} of {run_dir} have no fold<n>_swa.pt, so an SWA ensemble would "
+                f"cover {len(swa)} of {len(native)} folds. Predict with --checkpoint-channel "
+                "native or validation_selected instead."
+            )
+        return sorted(swa.items())
+
+    selected = []
+    for fold_idx, path in sorted(native.items()):
+        record = fold_shrinkage_record(run_dir, fold_idx)
+        if record is None:
+            raise FileNotFoundError(
+                f"Fold {fold_idx} of {run_dir} has no {SHRINKAGE_FILENAME}, so it made no "
+                "validation choice between its checkpoints. Only a run trained with "
+                "--drug_mean_shrinkage records one."
+            )
+        chosen = str(record.get("checkpoint", ""))
+        if chosen not in ("native", "swa"):
+            raise ValueError(
+                f"The shrinkage record of fold {fold_idx} of {run_dir} names "
+                f"{chosen!r} as its checkpoint, which is neither 'native' nor 'swa', so the "
+                "weights it was measured with are unknown."
+            )
+        if chosen == "native":
+            selected.append((fold_idx, path))
+            continue
+        if fold_idx not in swa:
+            raise FileNotFoundError(
+                f"Fold {fold_idx} selected its SWA checkpoint on validation, but "
+                f"{run_dir / f'fold{fold_idx}_swa.pt'} is missing."
+            )
+        selected.append((fold_idx, swa[fold_idx]))
+    return selected
 
 
 def build_model(

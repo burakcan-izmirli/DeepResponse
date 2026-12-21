@@ -19,10 +19,14 @@ import torch
 
 from config.constants import SELFIES_DRUG_MODES
 from src.inference.checkpoints import (
+    CHECKPOINT_CHANNELS,
     discover_fold_checkpoints,
     file_sha256,
     find_run_config,
+    fold_checkpoints,
+    fold_shrinkage_record,
     load_run_config,
+    resolve_checkpoint_channel,
 )
 from src.inference.config import load_inference_config
 from src.models.pretrained_model import load_pretrained_model
@@ -40,6 +44,13 @@ from src.inference.predictor import (
     resolve_cell_ids,
     validate_run_supported,
 )
+
+
+def _shrinkage_choice(value: str) -> bool:
+    """Read the true or false that may follow --shrinkage."""
+    if str(value).lower() in {"true", "false"}:
+        return str(value).lower() == "true"
+    raise argparse.ArgumentTypeError(f"--shrinkage takes true or false, got: {value}")
 
 
 def parse_arguments() -> argparse.Namespace:
@@ -69,7 +80,8 @@ def parse_arguments() -> argparse.Namespace:
         default=None,
         help="Results JSON holding a run's training arguments (defaults to the matching logs entry).",
     )
-    parser.add_argument(
+    checkpoint_choice = parser.add_mutually_exclusive_group()
+    checkpoint_choice.add_argument(
         "--checkpoint",
         action="append",
         default=None,
@@ -116,6 +128,26 @@ def parse_arguments() -> argparse.Namespace:
         help="Compounds encoded and predicted per chunk; bounds how much stays on the device.",
     )
     parser.add_argument(
+        "--shrinkage",
+        nargs="?",
+        const=True,
+        default=None,
+        type=_shrinkage_choice,
+        help="Pull each prediction towards the training mean of its compound, by the alpha the "
+             "run or model chose on its own validation rows. Compounds absent from training keep "
+             "their raw prediction. Left out, it follows whether the checkpoint in use carries "
+             "an alpha, so a run or model trained without the option is predicted raw.",
+    )
+    checkpoint_choice.add_argument(
+        "--checkpoint-channel",
+        default=None,
+        choices=CHECKPOINT_CHANNELS,
+        help="Which per-fold checkpoint of a run to predict with: the best-validation one, its "
+             "SWA average, or whichever of the two that fold's validation comparison chose. "
+             "Left out, a run that recorded a validation choice is predicted with it. Name the "
+             "files themselves with --checkpoint instead",
+    )
+    parser.add_argument(
         "--limit",
         type=int,
         default=0,
@@ -148,13 +180,23 @@ def resolve_runs(args: argparse.Namespace) -> list[tuple]:
         run_dir = Path(run_dir)
         config_path = Path(config_path) if config_path else find_run_config(run_dir)
         config = load_run_config(config_path)
-        runs.append((run_dir, config_path, config, discover_fold_checkpoints(run_dir)))
+        if args.checkpoint:
+            channel = None
+            available = [
+                (fold, path)
+                for paths in fold_checkpoints(run_dir).values()
+                for fold, path in sorted(paths.items())
+            ]
+        else:
+            channel = args.checkpoint_channel or resolve_checkpoint_channel(run_dir)
+            available = discover_fold_checkpoints(run_dir, channel)
+        runs.append((run_dir, config_path, config, available, channel))
 
     requested_checkpoints = args.checkpoint
     selected_by_run: dict[Path, list[tuple[int, Path]]] = {}
     if requested_checkpoints:
         requested = {Path(path).resolve(): path for path in requested_checkpoints}
-        for run_dir, _config_path, _config, checkpoints in runs:
+        for run_dir, _config_path, _config, checkpoints, _channel in runs:
             matched = [(fold, path) for fold, path in checkpoints if path.resolve() in requested]
             selected_by_run[run_dir] = matched
             for _fold, path in matched:
@@ -165,11 +207,11 @@ def resolve_runs(args: argparse.Namespace) -> list[tuple]:
                 f"These checkpoints are not fold checkpoints of the given run directories: {listed}"
             )
         runs = [
-            (run_dir, config_path, config, selected_by_run[run_dir])
-            for run_dir, config_path, config, _checkpoints in runs
+            (run_dir, config_path, config, selected_by_run[run_dir], channel)
+            for run_dir, config_path, config, _checkpoints, channel in runs
             if selected_by_run.get(run_dir)
         ]
-    for _run_dir, _config_path, config, _checkpoints in runs:
+    for _run_dir, _config_path, config, _checkpoints, _channel in runs:
         validate_run_supported(config)
     return runs
 
@@ -184,6 +226,11 @@ def main() -> None:
         raise SystemExit("Give either --model (a pretrained model) or --run-dir, not both.")
     if args.model and (args.run_config or args.checkpoint):
         raise SystemExit("--run-config and --checkpoint require --run-dir.")
+    if args.model and args.checkpoint_channel is not None:
+        raise SystemExit(
+            "--checkpoint-channel chooses between a run's fold checkpoints and needs --run-dir. "
+            "A pretrained model holds the one checkpoint its training run exported."
+        )
     if args.run_dir and (args.omics_mask is not None or args.omics_dir is not None):
         raise SystemExit("--omics-mask and --omics-dir require --model.")
     if not args.library and (args.id_column or args.name_column or args.smiles_column != "smiles"):
@@ -213,7 +260,7 @@ def main() -> None:
         if pretrained is not None
         else any(
             str(config.drug_representation_mode) in SELFIES_DRUG_MODES
-            for _, _, config, _ in runs
+            for _, _, config, _, _ in runs
         )
     )
 
@@ -241,6 +288,9 @@ def main() -> None:
         selected = list(raw_features) if cell_names == "all" else cell_names
         cells = resolve_cell_ids(selected, known_ids=set(raw_features))
         logging.info("Predicting %d compounds on %d cell lines", len(library), len(cells))
+        shrinkage = (
+            bool(pretrained.drug_mean_shrinkage) if args.shrinkage is None else args.shrinkage
+        )
         fold_predictions, records = predict_with_pretrained_model(
             pretrained,
             library,
@@ -249,6 +299,7 @@ def main() -> None:
             device,
             batch_size=int(args.batch_size),
             omics_mask=omics_mask,
+            shrinkage=shrinkage,
         )
         run_provenance = [
             {
@@ -261,12 +312,15 @@ def main() -> None:
                     pretrained.architecture.get("drug_representation_mode")
                 ),
                 "provenance": pretrained.provenance,
+                "shrinkage": shrinkage,
             }
         ]
     else:
         known_ids = None
-        if cell_names == "all" or any(config.data_source == "custom" for _, _, config, _ in runs):
-            sources = {str(config.data_source) for _, _, config, _ in runs}
+        if cell_names == "all" or any(
+            config.data_source == "custom" for _, _, config, _, _ in runs
+        ):
+            sources = {str(config.data_source) for _, _, config, _, _ in runs}
             if cell_names == "all" and len(sources) > 1:
                 logging.warning(
                     "The runs use the data sources %s; 'all' takes the cell lines of %s.",
@@ -282,7 +336,16 @@ def main() -> None:
         fold_predictions = []
         records = []
         run_provenance = []
-        for run_dir, config_path, config, checkpoints in runs:
+        for run_dir, config_path, config, checkpoints, channel in runs:
+            stored = [fold_shrinkage_record(run_dir, fold) is not None for fold, _ in checkpoints]
+            shrinkage = all(stored) if args.shrinkage is None else args.shrinkage
+            if shrinkage and not all(stored):
+                raise SystemExit(
+                    f"{sum(stored)} of the {len(stored)} folds of {run_dir} carry a shrinkage "
+                    "record, so shrinkage cannot be applied to every fold. Only a run trained "
+                    "with --drug_mean_shrinkage records one. Predict with --shrinkage false, or "
+                    "name the folds that have one with --checkpoint."
+                )
             predictions, run_records = predict_with_run(
                 config,
                 run_dir,
@@ -293,6 +356,8 @@ def main() -> None:
                 cache_dir=output_dir / "fold_statistics",
                 batch_size=int(args.batch_size),
                 extra_feature_paths=extra_features,
+                shrinkage=shrinkage,
+                checkpoint_channel=channel,
             )
             fold_predictions.extend(predictions)
             records.extend(run_records)
@@ -308,6 +373,7 @@ def main() -> None:
                         getattr(config, "response_decomposition", "none")
                     ),
                     "use_pathway_input": bool(getattr(config, "use_pathway_input", False)),
+                    "shrinkage": shrinkage,
                 }
             )
 
