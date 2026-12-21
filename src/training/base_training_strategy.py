@@ -44,6 +44,7 @@ from config.constants import (
 from config.defaults import DefaultConfig
 from src.dataset.base_dataset_strategy import load_gene_axis, parse_omics_mask
 from src.evaluation import compute_metrics, evaluate_test_metrics
+from src.evaluation import shrinkage as drug_mean_shrinkage
 from src.models.encoders.drug_encoder import DrugEncoder
 from src.models.pretrained_model import build_pretrained_model, save_pretrained_model
 from src.models import create_model, model_kwargs_from_config
@@ -205,6 +206,7 @@ class BaseTrainingStrategy(ABC):
         self._last_fold_metadata: dict = {}
         self._last_fold_idx: int = 1
         self._last_train_samples: int = 0
+        self._shrinkage_by_fold: dict[str, dict] = {}
         self._run_id = f"{now.strftime('%Y%m%d_%H%M%S')}_pid{os.getpid()}"
         self._log_run_id = f"{now.strftime('%Y-%m-%d_%H-%M-%S')}_pid{os.getpid()}"
 
@@ -388,6 +390,17 @@ class BaseTrainingStrategy(ABC):
         )
 
         self._load_best_checkpoint(model, checkpoint_path)
+        if bool(getattr(strategy_creator, "drug_mean_shrinkage", False)):
+            self._record_drug_mean_shrinkage(
+                strategy_creator=strategy_creator,
+                model=model,
+                train_loader=train_loader,
+                val_loader=val_loader,
+                fold_metadata=fold_metadata,
+                train_summary=train_summary,
+                checkpoint_path=checkpoint_path,
+                fold_idx=fold_idx,
+            )
         if test_loader is None:
             return dict(train_summary)
 
@@ -1340,7 +1353,138 @@ class BaseTrainingStrategy(ABC):
                     test_metrics[f"swa_{key}"] = float(value)
             self._load_best_checkpoint(model, checkpoint_path)
 
+        if self._shrinkage_by_fold.get(str(fold_idx)):
+            self._score_validation_selected(
+                strategy_creator=strategy_creator,
+                model=model,
+                test_loader=test_loader,
+                y_true=y_true,
+                fold_metadata=fold_metadata,
+                fold_results_dir=fold_results_dir,
+                collect_components=collect_components,
+                checkpoint_path=checkpoint_path,
+                fold_idx=fold_idx,
+                test_metrics=test_metrics,
+            )
+            self._load_best_checkpoint(model, checkpoint_path)
+
         return test_metrics
+
+    def _score_validation_selected(
+        self,
+        *,
+        strategy_creator,
+        model: nn.Module,
+        test_loader: DataLoader,
+        y_true,
+        fold_metadata: dict,
+        fold_results_dir: Path,
+        collect_components: bool,
+        checkpoint_path: str,
+        fold_idx: int,
+        test_metrics: dict,
+    ) -> None:
+        """Score the checkpoint and alpha a fold chose on validation, beside the other channels."""
+        record = self._shrinkage_by_fold[str(fold_idx)]
+        channel = str(record.get("checkpoint", "native"))
+        selected_path = (
+            checkpoint_path if channel == "native"
+            else self._swa_checkpoint_path(checkpoint_path)
+        )
+        if not os.path.exists(selected_path):
+            logging.warning(
+                "Fold %d selected its %s checkpoint, but %s is missing, so no "
+                "validation-selected test predictions were written.",
+                fold_idx,
+                channel,
+                selected_path,
+            )
+            return
+        meta = fold_metadata.get("test_metadata")
+        if meta is None:
+            logging.warning(
+                "Fold %d has no test metadata, so validation-selected predictions cannot be "
+                "matched to their drugs.",
+                fold_idx,
+            )
+            return
+        frame = pd.DataFrame(meta).reset_index(drop=True).copy()
+        if "smiles" not in frame.columns:
+            logging.warning(
+                "Fold %d test metadata carries no smiles column, so the drug of each row is "
+                "unknown and shrinkage cannot be applied to the test predictions.",
+                fold_idx,
+            )
+            return
+
+        self._load_best_checkpoint(model, selected_path)
+        y_pred, components = self._predict_with_components(
+            model, test_loader, collect_components=collect_components
+        )
+        y_pred = self._apply_target_inverse_transform(y_pred, fold_metadata)
+        if len(frame) != len(y_pred):
+            logging.warning(
+                "Fold %d: %d metadata rows against %d validation-selected predictions, so none "
+                "were written.",
+                fold_idx,
+                len(frame),
+                len(y_pred),
+            )
+            return
+
+        shrunk, known, unknown, candidate = drug_mean_shrinkage.apply_metadata(
+            y_pred,
+            frame["smiles"].astype(str).to_numpy(),
+            record,
+            drug_mean_shrinkage.SELECTED_CHANNEL,
+        )
+        out_dir = Path(fold_results_dir) / "validation_selected"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        selected_metrics = evaluate_test_metrics(
+            y_true,
+            shrunk,
+            None,
+            split_type=str(strategy_creator.split_type),
+            trainable_encoder_layers=int(strategy_creator.trainable_encoder_layers),
+            data_source=str(strategy_creator.data_source),
+            fold_idx=f"{fold_idx}_validation_selected",
+            output_dir=out_dir,
+            sample_metadata=self._metadata_with_prediction_components(meta, components),
+        )
+        for key, value in selected_metrics.items():
+            if isinstance(value, (int, float, np.generic)):
+                test_metrics[f"validation_selected_{key}"] = float(value)
+        test_metrics["validation_selected_alpha"] = float(candidate["alpha"])
+
+        (out_dir / "validation_selected_provenance.json").write_text(
+            json.dumps(
+                {
+                    "fold": int(fold_idx),
+                    "partition_seed": int(strategy_creator.random_state),
+                    "selected": str(record["selected"]),
+                    "alpha": float(candidate["alpha"]),
+                    "validation_rmse": float(candidate["validation_rmse"]),
+                    "checkpoint": str(selected_path),
+                    "checkpoint_sha256": hashlib.sha256(
+                        Path(selected_path).read_bytes()
+                    ).hexdigest(),
+                    "test_rows": int(len(frame)),
+                    "test_rows_with_training_drug": int(known),
+                    "test_rows_left_raw": int(unknown),
+                    "selection_metric": "validation_rmse",
+                },
+                indent=2,
+            )
+        )
+        logging.info(
+            "Fold %d validation-selected test output: %s at alpha %.2f, %d of %d test rows "
+            "shrunk",
+            fold_idx,
+            record["selected"],
+            float(candidate["alpha"]),
+            known,
+            len(frame),
+        )
 
     @staticmethod
     def _per_cell_scc(y_true, y_pred, cell_ids, min_n: int = 10):
@@ -1537,6 +1681,16 @@ class BaseTrainingStrategy(ABC):
         """Generate checkpoint path for a fold."""
         return str(self._get_run_dir(strategy_creator, create=True) / f"fold{fold_idx}.pt")
 
+    @staticmethod
+    def _swa_checkpoint_path(checkpoint_path: str | Path) -> str:
+        """Path the SWA average of a fold is written to, beside that fold's checkpoint."""
+        checkpoint_path = Path(checkpoint_path)
+        return str(
+            checkpoint_path.with_name(
+                f"{checkpoint_path.stem}_swa{checkpoint_path.suffix}"
+            )
+        )
+
     def _get_fold_results_dir(self, strategy_creator, fold_idx: int) -> Path:
         return self._get_run_dir(strategy_creator, create=False) / "results" / str(fold_idx)
 
@@ -1595,6 +1749,106 @@ class BaseTrainingStrategy(ABC):
         self._last_fold_idx = int(fold_idx)
         self._last_train_samples = int(len(train_loader.dataset))
 
+    def _collect_validation_rows(self, model: nn.Module, val_loader: DataLoader):
+        """Predictions, targets and SMILES of the validation rows, in one pass and one order."""
+        model.eval()
+        predictions, targets, smiles = [], [], []
+        with torch.no_grad():
+            for batch in val_loader:
+                predictions.append(self._tensor_to_numpy(self._forward_batch(model, batch)))
+                targets.append(self._tensor_to_numpy(self._batch_targets(batch)))
+                smiles.extend(batch["smiles"])
+        if not predictions:
+            raise ValueError("The validation DataLoader yielded no batches.")
+        return (
+            np.concatenate(predictions).ravel(),
+            np.concatenate(targets).ravel(),
+            smiles,
+        )
+
+    def _record_drug_mean_shrinkage(
+        self,
+        *,
+        strategy_creator,
+        model: nn.Module,
+        train_loader: DataLoader,
+        val_loader: DataLoader | None,
+        fold_metadata: dict,
+        train_summary: dict,
+        checkpoint_path: str,
+        fold_idx: int,
+    ) -> None:
+        """Choose this fold's shrinkage on validation alone and store it for inference."""
+        if val_loader is None:
+            logging.warning(
+                "Fold %d held out no validation rows, so no shrinkage was chosen.", fold_idx
+            )
+            return
+        train_dataset = train_loader.dataset
+        train_identities = drug_mean_shrinkage.drug_identities(train_dataset.smiles)
+        train_targets = self._apply_target_inverse_transform(
+            self._tensor_to_numpy(train_dataset.targets).ravel(), fold_metadata
+        )
+        means = drug_mean_shrinkage.train_drug_means(train_identities, train_targets)
+
+        swa_checkpoint_path = str(train_summary.get("swa_checkpoint_path", ""))
+        sources = [("native", checkpoint_path)]
+        if swa_checkpoint_path and os.path.exists(swa_checkpoint_path):
+            sources.append(("swa", swa_checkpoint_path))
+
+        candidates: dict[str, dict] = {}
+        validation_rows = 0
+        for channel, path in sources:
+            self._load_best_checkpoint(model, path)
+            predictions, targets, smiles = self._collect_validation_rows(model, val_loader)
+            predictions = self._apply_target_inverse_transform(predictions, fold_metadata)
+            targets = self._apply_target_inverse_transform(targets, fold_metadata)
+            identities = drug_mean_shrinkage.drug_identities(smiles)
+            validation_rows = int(targets.size)
+            alpha, shrunk_rmse = drug_mean_shrinkage.select_alpha(
+                predictions, identities, means, targets
+            )
+            candidates[channel] = {
+                "alpha": 1.0,
+                "checkpoint": channel,
+                "validation_rmse": drug_mean_shrinkage.rmse(predictions, targets),
+            }
+            candidates[f"{channel}+shrinkage"] = {
+                "alpha": float(alpha),
+                "checkpoint": channel,
+                "validation_rmse": float(shrunk_rmse),
+            }
+        self._load_best_checkpoint(model, checkpoint_path)
+
+        selected = drug_mean_shrinkage.select_channel(
+            {name: record["validation_rmse"] for name, record in candidates.items()}
+        )
+        metadata = drug_mean_shrinkage.build_metadata(
+            means=means,
+            candidates=candidates,
+            selected=selected,
+            fold_idx=fold_idx,
+            partition_seed=int(strategy_creator.random_state),
+            train_rows=int(train_targets.size),
+            validation_rows=validation_rows,
+        )
+        self._shrinkage_by_fold[str(fold_idx)] = metadata
+        results_dir = self._get_fold_results_dir(strategy_creator, fold_idx)
+        results_dir.mkdir(parents=True, exist_ok=True)
+        (results_dir / "drug_mean_shrinkage.json").write_text(json.dumps(metadata, indent=2))
+        logging.info(
+            "Fold %d shrinkage: selected %s (alpha=%.2f, validation RMSE %.6f) over %s, "
+            "%d training drugs",
+            fold_idx,
+            selected,
+            metadata["alpha"],
+            candidates[selected]["validation_rmse"],
+            ", ".join(
+                f"{name} {record['validation_rmse']:.6f}" for name, record in candidates.items()
+            ),
+            len(means),
+        )
+
     def _export_model(self, strategy_creator) -> None:
         """Write the checkpoint this run selected as a pretrained model directory."""
         output_dir = getattr(strategy_creator, "export_model", None)
@@ -1628,8 +1882,23 @@ class BaseTrainingStrategy(ABC):
             selformer_source = pretrained.tokenizer_dir or DIR_PRETRAINED_SELFORMER
 
         checkpoint_path = self._get_checkpoint_path(strategy_creator, self._last_fold_idx)
-        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
         metadata = self._last_fold_metadata
+        shrinkage = self._shrinkage_by_fold.get(str(self._last_fold_idx), {})
+        if shrinkage.get("checkpoint") == "swa":
+            swa_path = self._swa_checkpoint_path(checkpoint_path)
+            if not os.path.exists(swa_path):
+                raise FileNotFoundError(
+                    f"Fold {self._last_fold_idx} selected its SWA checkpoint on validation, but "
+                    f"{swa_path} is missing, so the selected weights cannot be exported."
+                )
+            checkpoint_path = swa_path
+        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+        if pretrained is not None and pretrained.drug_mean_shrinkage and not shrinkage:
+            logging.warning(
+                "The model being fine-tuned carries shrinkage metadata, which does not "
+                "describe this run's weights or training rows and is not carried over. "
+                "Re-run with --drug_mean_shrinkage to fit it on this run's validation rows."
+            )
         save_pretrained_model(
             output_dir,
             state_dict=checkpoint["model_state_dict"],
@@ -1640,15 +1909,19 @@ class BaseTrainingStrategy(ABC):
             cell_feature_std=stats[1],
             target_transform=str(metadata.get("target_transform", "none")),
             target_mean=float(metadata.get("target_mean", 0.0)),
+            drug_mean_shrinkage=shrinkage,
             provenance={
                 "run_id": self._run_id,
                 "data_source": str(strategy_creator.data_source),
                 "split_type": str(strategy_creator.split_type),
                 "training_mode": training_mode,
-                "model_selection": (
-                    LAST_EPOCH_SELECTION
-                    if training_mode == "full"
-                    else BEST_VALIDATION_SELECTION
+                "model_selection": str(
+                    checkpoint.get("selection_rule")
+                    or (
+                        LAST_EPOCH_SELECTION
+                        if training_mode == "full"
+                        else BEST_VALIDATION_SELECTION
+                    )
                 ),
                 "train_samples": int(self._last_train_samples),
                 "epochs": int(strategy_creator.epochs),
@@ -1889,9 +2162,7 @@ class BaseTrainingStrategy(ABC):
 
         swa_enabled = 0.0 < swa_start_pct < 1.0
         swa_start_epoch = max(1, int(n_epochs * swa_start_pct)) if swa_enabled else n_epochs + 1
-        swa_checkpoint_path = str(Path(checkpoint_path).with_name(
-            f"{Path(checkpoint_path).stem}_swa{Path(checkpoint_path).suffix}"
-        ))
+        swa_checkpoint_path = self._swa_checkpoint_path(checkpoint_path)
         swa_model: AveragedModel | None = None
         swa_scheduler: SWALR | None = None
         swa_n_averaged = 0

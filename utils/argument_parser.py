@@ -13,6 +13,7 @@ from src.dataset.base_dataset_strategy import parse_omics_mask
 from config.constants import (
     ALLOWED_CHECKPOINT_METRICS,
     DATA_SOURCES,
+    DRUG_MEAN_SHRINKAGE_SPLITS,
     FINETUNE_SCOPES,
     DRUG_REPRESENTATION_MODES,
     ENCODER_POOLING_CHOICES,
@@ -402,6 +403,16 @@ def argument_parser() -> argparse.Namespace:
              f"(default: {defaults.swa_start_pct}, or 0 with --training_mode full)",
     )
     advanced_group.add_argument(
+        "--drug_mean_shrinkage",
+        default=defaults.drug_mean_shrinkage,
+        type=_parse_bool,
+        help="After training, choose on validation alone how far each fold's predictions are "
+             "pulled towards the training mean of their drug, and store the choice for "
+             "inference. Scoring and checkpoint selection are unchanged. Left out, it is on "
+             f"for {', '.join(sorted(DRUG_MEAN_SHRINKAGE_SPLITS))} and off for the splits that "
+             "hold out whole drugs, where there is no training mean to shrink towards",
+    )
+    advanced_group.add_argument(
         "--swa_lr",
         default=defaults.swa_lr,
         type=float,
@@ -492,11 +503,21 @@ def argument_parser() -> argparse.Namespace:
 
 
 def _resolve_training_mode_defaults(args: argparse.Namespace, defaults: DefaultConfig) -> None:
-    """Fill in the options that were not given and whose default depends on the training mode."""
+    """Fill in the options that were not given and whose default follows the run's own setup."""
     if not hasattr(args, "swa_start_pct"):
         args.swa_start_pct = 0.0 if args.training_mode == "full" else defaults.swa_start_pct
         if args.training_mode == "full":
             logging.info("Training mode 'full' has no validation set: SWA averaging is off.")
+    requested_shrinkage = args.drug_mean_shrinkage
+    if requested_shrinkage is None:
+        args.drug_mean_shrinkage = args.split_type in DRUG_MEAN_SHRINKAGE_SPLITS
+    if args.training_mode == "full":
+        if requested_shrinkage:
+            logging.warning(
+                "Training mode 'full' holds out no validation rows, and alpha may be chosen on "
+                "nothing else, so --drug_mean_shrinkage is off for this run."
+            )
+        args.drug_mean_shrinkage = False
 
 
 def _validate_training_mode(parser: ArgumentParser, args: argparse.Namespace) -> None:
