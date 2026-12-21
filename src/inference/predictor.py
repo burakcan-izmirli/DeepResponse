@@ -24,10 +24,14 @@ from src.dataset.base_dataset_strategy import (
     normalize_cell_features,
     parse_omics_mask,
 )
+from src.evaluation import shrinkage as drug_mean_shrinkage
 from src.inference.checkpoints import (
+    SHRINKAGE_FILENAME,
     build_model,
+    channel_of_checkpoint,
     discover_fold_checkpoints,
     file_sha256,
+    fold_shrinkage_record,
     load_checkpoint_weights,
 )
 from src.models.pretrained_model import (
@@ -543,6 +547,43 @@ def predict_compound_cell_grid(
     return predictions, encoded_rows, failed_rows
 
 
+def apply_fold_shrinkage(
+    run_dir,
+    fold_idx: int,
+    predictions: np.ndarray,
+    smiles,
+    channel: str = "native",
+) -> dict:
+    """Shrink one fold's predictions with the alpha measured for the checkpoint in use."""
+    record = fold_shrinkage_record(run_dir, fold_idx)
+    if record is None:
+        raise FileNotFoundError(
+            f"--shrinkage needs {Path(run_dir) / 'results' / str(fold_idx) / SHRINKAGE_FILENAME}, "
+            "which only a run trained with --drug_mean_shrinkage writes. Predict without "
+            "--shrinkage, or retrain with the option to fit alpha on that run's validation rows."
+        )
+    shrunk, known, unknown, candidate = drug_mean_shrinkage.apply_metadata(
+        predictions, smiles, record, channel
+    )
+    logger.info(
+        "Fold %d shrinkage: alpha %.2f from %s, %d compounds seen in training and %d left raw",
+        fold_idx,
+        float(candidate["alpha"]),
+        candidate["name"],
+        known,
+        unknown,
+    )
+    return {
+        "predictions": shrunk,
+        "shrinkage_applied": True,
+        "shrinkage_channel": str(channel),
+        "shrinkage_alpha": float(candidate["alpha"]),
+        "shrinkage_selected": str(candidate["name"]),
+        "shrinkage_known_compounds": known,
+        "shrinkage_unknown_compounds": unknown,
+    }
+
+
 def predict_with_run(
     config: SimpleNamespace,
     run_dir: Path,
@@ -553,10 +594,12 @@ def predict_with_run(
     cache_dir: Path | None = None,
     batch_size: int = DEFAULT_BATCH_SIZE,
     extra_feature_paths: list[Path | str] | None = None,
+    shrinkage: bool = False,
+    checkpoint_channel: str | None = None,
 ) -> tuple[list[np.ndarray], list[dict]]:
     """Predict every compound-cell pair with each fold checkpoint of one training run."""
     validate_run_supported(config)
-    checkpoints = checkpoints or discover_fold_checkpoints(run_dir)
+    checkpoints = checkpoints or discover_fold_checkpoints(run_dir, checkpoint_channel or "native")
     strategy, statistics = fold_cell_feature_statistics(config, cache_dir=cache_dir)
 
     cell_ids = [depmap_id for _display, depmap_id in cells]
@@ -599,6 +642,17 @@ def predict_with_run(
         predictions = BaseTrainingStrategy._apply_target_inverse_transform(
             predictions, fold_statistics
         )
+        channel = (
+            drug_mean_shrinkage.SELECTED_CHANNEL
+            if checkpoint_channel == drug_mean_shrinkage.SELECTED_CHANNEL
+            else channel_of_checkpoint(checkpoint_path)
+        )
+        shrinkage_record = {"shrinkage_applied": False}
+        if shrinkage:
+            shrinkage_record = apply_fold_shrinkage(
+                run_dir, fold_idx, predictions, smiles, channel
+            )
+            predictions = shrinkage_record.pop("predictions")
         fold_predictions.append(predictions)
         non_finite_predicted = int(
             (~np.isfinite(predictions[np.asarray(encoded_rows)])).sum()
@@ -609,6 +663,7 @@ def predict_with_run(
                 "partition_seed": int(config.random_state),
                 "fold": fold_idx,
                 "checkpoint": str(checkpoint_path),
+                "checkpoint_channel": channel,
                 "checkpoint_sha256": file_sha256(checkpoint_path),
                 "epoch": metadata.get("epoch"),
                 "library_compounds": len(smiles),
@@ -616,6 +671,7 @@ def predict_with_run(
                 "unencodable_compounds": len(failed_rows),
                 "unencodable_rows": failed_rows,
                 "non_finite_predictions": non_finite_predicted,
+                **shrinkage_record,
             }
         )
         logger.info(
@@ -706,6 +762,50 @@ def pretrained_cell_features(
 
 
 @torch.no_grad()
+def apply_pretrained_shrinkage(
+    pretrained: PretrainedModel,
+    predictions: np.ndarray,
+    smiles,
+    omics_mask: list[float] | None,
+) -> dict:
+    """Shrink a pretrained model's predictions with the alpha its own training run chose."""
+    record = pretrained.drug_mean_shrinkage
+    if not record:
+        raise ValueError(
+            f"{pretrained.directory} carries no shrinkage metadata, so --shrinkage has no alpha "
+            "and no training drug means to use. It was exported either before this option "
+            "existed or from a run without --drug_mean_shrinkage."
+        )
+    if omics_mask is not None and [float(v) for v in omics_mask] != [
+        float(v) for v in pretrained.omics_mask
+    ]:
+        logger.warning(
+            "--omics-mask %s differs from the %s the model was trained and its alpha fitted "
+            "under. Shrinkage is applied as stored, but alpha describes the model's accuracy "
+            "on the training mask, so check it before trusting the calibration.",
+            omics_mask,
+            pretrained.omics_mask,
+        )
+    shrunk, known, unknown, candidate = drug_mean_shrinkage.apply_metadata(
+        predictions, smiles, record, drug_mean_shrinkage.SELECTED_CHANNEL
+    )
+    logger.info(
+        "Pretrained shrinkage: alpha %.2f from %s, %d compounds seen in training and %d left raw",
+        float(candidate["alpha"]),
+        candidate["name"],
+        known,
+        unknown,
+    )
+    return {
+        "predictions": shrunk,
+        "shrinkage_applied": True,
+        "shrinkage_alpha": float(candidate["alpha"]),
+        "shrinkage_selected": str(candidate["name"]),
+        "shrinkage_known_compounds": known,
+        "shrinkage_unknown_compounds": unknown,
+    }
+
+
 def predict_with_pretrained_model(
     pretrained: PretrainedModel,
     library: pd.DataFrame,
@@ -714,6 +814,7 @@ def predict_with_pretrained_model(
     device: str,
     batch_size: int = DEFAULT_BATCH_SIZE,
     omics_mask: list[float] | None = None,
+    shrinkage: bool = False,
 ) -> tuple[list[np.ndarray], list[dict]]:
     """Predict every compound-cell pair with a pretrained model and its stored statistics."""
     model = build_pretrained_model(pretrained, device)
@@ -748,10 +849,15 @@ def predict_with_pretrained_model(
             "target_mean": pretrained.target_mean,
         },
     )
+    shrinkage_record = {"shrinkage_applied": False}
+    if shrinkage:
+        shrinkage_record = apply_pretrained_shrinkage(pretrained, predictions, smiles, omics_mask)
+        predictions = shrinkage_record.pop("predictions")
     non_finite_predicted = int(
         (~np.isfinite(predictions[np.asarray(encoded_rows)])).sum()
     ) if encoded_rows else 0
     record = {
+        **shrinkage_record,
         "model": str(pretrained.directory),
         "model_sha256": file_sha256(pretrained.directory / "model.pt"),
         "library_compounds": len(smiles),
