@@ -942,7 +942,7 @@ class GDSCDatasetCreator(BaseDatasetCreator):
         records["smiles"] = records["smiles"].apply(self.normalize_smiles_text)
         records = records.dropna(subset=["smiles"]).reset_index(drop=True)
 
-        gene_axis = self.get_ccle_gdsc_l1000_gene_axis()
+        gene_axis = self.get_gdsc_l1000_gene_axis()
         expr = self._load_expression_matrix(gene_axis, records, cosmic_to_depmap)
         depmap_ids_requested = set(records["cell_line_name"].astype(str))
 

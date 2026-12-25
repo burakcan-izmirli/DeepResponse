@@ -6,6 +6,7 @@ import logging
 from pathlib import Path
 
 from config.constants import PROJECT_ROOT, RESPONSE_FEATURES_FILENAME
+from dataset_creator.cross_domain import cross_domain_dataset_creator as cross_domain
 from config.defaults import DefaultConfig
 from src.comet.initialize import create_comet_experiment
 from src.dataset.cell_stratified_dataset_strategy import CellStratifiedDatasetStrategy
@@ -99,7 +100,27 @@ class StrategyResolver:
         data_dir = getattr(self.args, "data_dir", None)
         if data_dir:
             return Path(data_dir)
+        if self.split_type == "cross_domain":
+            return self._cross_domain_dir(self.data_source)
         return PROJECT_ROOT / "dataset_creator" / self.data_source / "processed"
+
+    def _cross_domain_dir(self, source: str) -> Path:
+        """Where one side of a cross-domain pair keeps its shared-axis dataset."""
+        if self.evaluation_source is None:
+            raise ValueError("evaluation_source must be provided for cross_domain split type.")
+        try:
+            directory = cross_domain.pair_directory(self.data_source, self.evaluation_source) / source
+        except ValueError:
+            return PROJECT_ROOT / "dataset_creator" / source / "processed"
+        if not (directory / RESPONSE_FEATURES_FILENAME).is_file():
+            raise FileNotFoundError(
+                f"{directory} holds no cross-domain dataset. Both sides are built on the shared "
+                "gene axis by\n  python -m dataset_creator.cross_domain.cross_domain_dataset_creator"
+                f" --sources {self.data_source} {self.evaluation_source}\n"
+                "after the two standalone datasets have been created. The standalone datasets are "
+                "on their own wider gene axes and must not be used for a cross-domain run."
+            )
+        return directory
 
     def get_cell_feature_overrides(self) -> dict:
         """Build the dataset keyword arguments that replace the processed npz and its statistics."""
@@ -165,9 +186,7 @@ class StrategyResolver:
         """Return the evaluation dataset CSV path for cross-domain runs."""
         if self.evaluation_source is None:
             raise ValueError("evaluation_source must be provided for cross_domain split type.")
-        return str(
-            PROJECT_ROOT / "dataset_creator" / self.evaluation_source / "processed" / "drug_response_features.csv"
-        )
+        return str(self._cross_domain_dir(self.evaluation_source) / RESPONSE_FEATURES_FILENAME)
 
     def _validate_config(self) -> None:
         """Warn about misconfigured options that would have no effect."""

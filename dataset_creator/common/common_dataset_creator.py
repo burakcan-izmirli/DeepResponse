@@ -25,11 +25,7 @@ class BaseDatasetCreator(ABC):
         "pic50",
     ]
     OMICS_ORDER = ["gene_expression", "crispr", "copy_number_variation", "methylation"]
-    _ensembl_symbol_map_cache: Optional[Dict[str, str]] = None
-    _gdsc_expression_gene_set_cache: Optional[Set[str]] = None
-    _ccle_expression_gene_set_cache: Optional[Set[str]] = None
-    _l1000_gene_axis_cache: Optional[List[str]] = None
-    _ccle_gdsc_l1000_axis_cache: Optional[List[str]] = None
+    _file_caches: Dict[str, Dict[tuple, object]] = {}
 
     def __init__(self, base_dir: Path):
         """Initialize the base dataset creator."""
@@ -45,9 +41,6 @@ class BaseDatasetCreator(ABC):
         )
         self.drug_vocabulary_path = self.reference_dir / "drug_vocabulary.csv"
         self.census_gene_names_path = self.reference_dir / "census_gene_names.csv"
-        self.cross_domain_gene_axis_path = (
-            self.reference_dir / "ccle_gdsc_gene_intersection.csv"
-        )
         self.gencode_gtf_path = self.reference_dir / "gencode_v19_genes.gtf"
         self.l1000_genes_path = self.reference_dir / "l1000_genes.txt"
         self.gdsc_expression_reference_path = (
@@ -65,6 +58,22 @@ class BaseDatasetCreator(ABC):
             self.processed_dir / "drug_response_features.csv"
         )
         self.cell_line_features_path = self.processed_dir / "cell_line_features.npz"
+
+    @staticmethod
+    def _file_signature(path: Path) -> tuple:
+        """What identifies a file for caching: its path, size and modification time."""
+        stat = Path(path).stat()
+        return (str(Path(path).resolve()), stat.st_size, stat.st_mtime_ns)
+
+    @classmethod
+    def _cached(cls, name: str, path: Path):
+        """The value cached under this name for this exact file, or None."""
+        return cls._file_caches.get(name, {}).get(cls._file_signature(path))
+
+    @classmethod
+    def _remember(cls, name: str, path: Path, value) -> None:
+        """Cache a value against the file it was built from, dropping any older entry."""
+        cls._file_caches[name] = {cls._file_signature(path): value}
 
     @staticmethod
     def clean_string(s: object) -> str:
@@ -92,17 +101,11 @@ class BaseDatasetCreator(ABC):
             )
         return set(ref["depmap_id"].dropna().astype(str).unique())
 
-    def load_cross_domain_gene_axis(self) -> List[str]:
-        """Return cleaned gene axis from the CCLE/GDSC intersection file."""
-        gene_df = pd.read_csv(self.cross_domain_gene_axis_path)
-        gene_col = gene_df.columns[0]
-        genes = gene_df[gene_col].astype(str).apply(self.clean_string).tolist()
-        return [g for g in genes if g]
-
     def load_l1000_gene_axis(self, expected_count: int = 978) -> List[str]:
         """Load cleaned L1000 genes preserving file order."""
-        if BaseDatasetCreator._l1000_gene_axis_cache is not None:
-            return list(BaseDatasetCreator._l1000_gene_axis_cache)
+        cached = BaseDatasetCreator._cached("l1000_axis", self.l1000_genes_path)
+        if cached is not None:
+            return list(cached)
 
         with self.l1000_genes_path.open(
             "r", encoding="utf-8", errors="ignore"
@@ -123,13 +126,14 @@ class BaseDatasetCreator(ABC):
                 f"Expected {expected_count} L1000 genes in {self.l1000_genes_path}, found {len(deduped)}."
             )
 
-        BaseDatasetCreator._l1000_gene_axis_cache = deduped
+        BaseDatasetCreator._remember("l1000_axis", self.l1000_genes_path, deduped)
         return list(deduped)
 
     def load_gencode_ensembl_to_symbol_map(self) -> Dict[str, str]:
         """Load Ensembl gene id (no version) -> gene symbol from the shared GTF."""
-        if BaseDatasetCreator._ensembl_symbol_map_cache is not None:
-            return BaseDatasetCreator._ensembl_symbol_map_cache.copy()
+        cached = BaseDatasetCreator._cached("ensembl_symbol_map", self.gencode_gtf_path)
+        if cached is not None:
+            return cached.copy()
 
         mapping: Dict[str, str] = {}
         with self.gencode_gtf_path.open(
@@ -148,13 +152,14 @@ class BaseDatasetCreator(ABC):
                     continue
                 mapping[gene_id.split(".", 1)[0].upper()] = str(gene_name)
 
-        BaseDatasetCreator._ensembl_symbol_map_cache = mapping
+        BaseDatasetCreator._remember("ensembl_symbol_map", self.gencode_gtf_path, mapping)
         return mapping.copy()
 
     def _load_gdsc_available_expression_genes(self) -> Set[str]:
         """Load normalized gene names available in the GDSC expression matrix."""
-        if BaseDatasetCreator._gdsc_expression_gene_set_cache is not None:
-            return BaseDatasetCreator._gdsc_expression_gene_set_cache.copy()
+        cached = BaseDatasetCreator._cached("gdsc_expression_genes", self.gdsc_expression_reference_path)
+        if cached is not None:
+            return cached.copy()
 
         genes = pd.read_csv(
             self.gdsc_expression_reference_path, usecols=[0], low_memory=False
@@ -162,13 +167,14 @@ class BaseDatasetCreator(ABC):
         gene_set = {
             self.clean_string(g) for g in genes.astype(str) if self.clean_string(g)
         }
-        BaseDatasetCreator._gdsc_expression_gene_set_cache = gene_set
+        BaseDatasetCreator._remember("gdsc_expression_genes", self.gdsc_expression_reference_path, gene_set)
         return gene_set.copy()
 
     def _load_ccle_available_expression_genes(self) -> Set[str]:
         """Load normalized gene names available in the CCLE expression matrix."""
-        if BaseDatasetCreator._ccle_expression_gene_set_cache is not None:
-            return BaseDatasetCreator._ccle_expression_gene_set_cache.copy()
+        cached = BaseDatasetCreator._cached("ccle_expression_genes", self.ccle_expression_reference_path)
+        if cached is not None:
+            return cached.copy()
 
         ensembl_to_symbol = self.load_gencode_ensembl_to_symbol_map()
         first_col = (
@@ -186,30 +192,35 @@ class BaseDatasetCreator(ABC):
         gene_set = {
             self.clean_string(gene) for gene in symbols if self.clean_string(gene)
         }
-        BaseDatasetCreator._ccle_expression_gene_set_cache = gene_set
+        BaseDatasetCreator._remember("ccle_expression_genes", self.ccle_expression_reference_path, gene_set)
         return gene_set.copy()
 
-    def get_ccle_gdsc_l1000_gene_axis(self) -> List[str]:
-        """Return fixed L1000 axis shared by both GDSC and CCLE expression data."""
-        if BaseDatasetCreator._ccle_gdsc_l1000_axis_cache is not None:
-            return list(BaseDatasetCreator._ccle_gdsc_l1000_axis_cache)
+    def get_gdsc_l1000_gene_axis(self) -> List[str]:
+        """Return the L1000 axis a standalone GDSC dataset can fill from GDSC expression."""
+        cached = BaseDatasetCreator._cached("gdsc_l1000_axis", self.gdsc_expression_reference_path)
+        if cached is not None:
+            return list(cached)
 
-        l1000_axis = self.load_l1000_gene_axis(expected_count=978)
-        gdsc_genes = self._load_gdsc_available_expression_genes()
-        ccle_genes = self._load_ccle_available_expression_genes()
-        shared = gdsc_genes.intersection(ccle_genes)
-        axis = [gene for gene in l1000_axis if gene in shared]
+        available = self._load_gdsc_available_expression_genes()
+        axis = [gene for gene in self.load_l1000_gene_axis(expected_count=978) if gene in available]
         if not axis:
-            raise ValueError(
-                "No overlap found for L1000 ∩ GDSC expression genes ∩ CCLE expression genes."
-            )
+            raise ValueError("No overlap found for L1000 ∩ GDSC expression genes.")
+        BaseDatasetCreator._remember("gdsc_l1000_axis", self.gdsc_expression_reference_path, axis)
+        logger.info("Resolved standalone GDSC L1000 axis with %d genes.", len(axis))
+        return list(axis)
 
-        self.save_gene_axis(axis, self.cross_domain_gene_axis_path)
-        BaseDatasetCreator._ccle_gdsc_l1000_axis_cache = axis
-        logger.info(
-            "Resolved cross-domain fixed L1000 axis with %d genes from shared GDSC/CCLE availability.",
-            len(axis),
-        )
+    def get_ccle_l1000_gene_axis(self) -> List[str]:
+        """Return the L1000 axis a standalone CCLE dataset can fill from CCLE expression."""
+        cached = BaseDatasetCreator._cached("ccle_l1000_axis", self.ccle_expression_reference_path)
+        if cached is not None:
+            return list(cached)
+
+        available = self._load_ccle_available_expression_genes()
+        axis = [gene for gene in self.load_l1000_gene_axis(expected_count=978) if gene in available]
+        if not axis:
+            raise ValueError("No overlap found for L1000 ∩ CCLE expression genes.")
+        BaseDatasetCreator._remember("ccle_l1000_axis", self.ccle_expression_reference_path, axis)
+        logger.info("Resolved standalone CCLE L1000 axis with %d genes.", len(axis))
         return list(axis)
 
     def save_gene_axis(self, gene_axis: List[str], output_path: Path) -> None:
@@ -223,52 +234,6 @@ class BaseDatasetCreator(ABC):
         gene_col = gene_df.columns[0]
         genes = gene_df[gene_col].astype(str).apply(self.clean_string).tolist()
         return [g for g in genes if g]
-
-    def apply_cross_domain_intersection(
-        self,
-        cell_line_features_df: pd.DataFrame,
-        gene_axis: List[str],
-        other_axis_path: Path,
-    ) -> Tuple[pd.DataFrame, List[str]]:
-        """Apply post-filter intersection axis to cell line features."""
-        other_axis = self.load_gene_axis(other_axis_path)
-        other_set = set(other_axis)
-        intersection_set = set(gene_axis).intersection(other_set)
-        if not intersection_set:
-            raise ValueError(f"No overlapping genes between axes: {other_axis_path}")
-
-        if self.cross_domain_gene_axis_path.exists():
-            canonical = [
-                g for g in self.load_cross_domain_gene_axis() if g in intersection_set
-            ]
-            if not canonical:
-                raise ValueError(
-                    f"Cross-domain axis at {self.cross_domain_gene_axis_path} has no overlap with current axes."
-                )
-        else:
-            canonical = [g for g in gene_axis if g in intersection_set]
-
-        index_map = {g: i for i, g in enumerate(gene_axis)}
-        indices = [index_map[g] for g in canonical if g in index_map]
-
-        filtered_df = cell_line_features_df.copy()
-        filtered_df["cell_line_features"] = filtered_df["cell_line_features"].apply(
-            lambda arr: (
-                arr[indices, :]
-                if isinstance(arr, np.ndarray)
-                and arr.ndim == 2
-                and arr.shape[0] == len(gene_axis)
-                else (
-                    arr[:, indices]
-                    if isinstance(arr, np.ndarray)
-                    and arr.ndim == 2
-                    and arr.shape[1] == len(gene_axis)
-                    else arr
-                )
-            )
-        )
-        self.save_gene_axis(canonical, self.cross_domain_gene_axis_path)
-        return filtered_df, canonical
 
     def load_gene_name_set(self) -> Optional[Set[str]]:
         """Load the cancer gene census list and its synonyms."""
@@ -758,10 +723,7 @@ class BaseDatasetCreator(ABC):
         df: pd.DataFrame,
         variance_threshold_log: float = 1.0,
     ) -> pd.DataFrame:
-        """
-        Collapse to one row per (smiles, cell_line_name) with median pic50.
-        Pairs with pic50 range > variance_threshold_log are treated as unsafe and removed.
-        """
+        """Collapse to one row per (smiles, cell_line_name) with median pic50, dropping over-wide pairs."""
         if df.empty:
             return df
 

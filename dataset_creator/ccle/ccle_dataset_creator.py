@@ -668,7 +668,7 @@ class CCLEDatasetCreator(BaseDatasetCreator):
         vocab_tuple = self.load_drug_vocabulary()
         canonical_smiles_map = self.load_canonical_smiles_map()
         drug_list, reference_smiles_map = self._filter_reference_drugs()
-        gene_axis = self.get_ccle_gdsc_l1000_gene_axis()
+        gene_axis = self.get_ccle_l1000_gene_axis()
 
         _, expr_df, cell_map = self.load_gene_expression_data()
         expr_df = expr_df.set_index("gene_name")
@@ -758,8 +758,6 @@ class CCLEDatasetCreator(BaseDatasetCreator):
             dataset = self.expand_drug_synonyms(dataset, vocab_tuple)
             dataset = self._harmonize_reference_smiles(dataset, reference_smiles_map)
 
-        # For CCLE-only drug aliases not present in the reference set, fall back to
-        # canonicalsmiles from the shared drugbank vocabulary via the same synonym->common mapping.
         combined_dict = vocab_tuple[1] if vocab_tuple else None
         dataset = self._apply_canonical_smiles(
             dataset, canonical_smiles_map, combined_dict, reference_smiles_map
