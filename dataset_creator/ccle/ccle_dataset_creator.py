@@ -668,7 +668,7 @@ class CCLEDatasetCreator(BaseDatasetCreator):
         vocab_tuple = self.load_drug_vocabulary()
         canonical_smiles_map = self.load_canonical_smiles_map()
         drug_list, reference_smiles_map = self._filter_reference_drugs()
-        gene_axis = self.get_ccle_gdsc_l1000_gene_axis()
+        gene_axis = self.get_ccle_l1000_gene_axis()
 
         _, expr_df, cell_map = self.load_gene_expression_data()
         expr_df = expr_df.set_index("gene_name")
