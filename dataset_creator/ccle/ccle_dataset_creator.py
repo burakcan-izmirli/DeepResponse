@@ -758,8 +758,6 @@ class CCLEDatasetCreator(BaseDatasetCreator):
             dataset = self.expand_drug_synonyms(dataset, vocab_tuple)
             dataset = self._harmonize_reference_smiles(dataset, reference_smiles_map)
 
-        # For CCLE-only drug aliases not present in the reference set, fall back to
-        # canonicalsmiles from the shared drugbank vocabulary via the same synonym->common mapping.
         combined_dict = vocab_tuple[1] if vocab_tuple else None
         dataset = self._apply_canonical_smiles(
             dataset, canonical_smiles_map, combined_dict, reference_smiles_map

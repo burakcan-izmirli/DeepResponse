@@ -25,9 +25,6 @@ class BaseDatasetCreator(ABC):
         "pic50",
     ]
     OMICS_ORDER = ["gene_expression", "crispr", "copy_number_variation", "methylation"]
-    # Every cache is keyed by the file it was read from and that file's size and
-    # modification time, so replacing a raw file inside one process cannot serve a gene set
-    # or an axis built from the file it replaced.
     _file_caches: Dict[str, Dict[tuple, object]] = {}
 
     def __init__(self, base_dir: Path):
