@@ -82,7 +82,7 @@ def argument_parser() -> argparse.Namespace:
     dataset_group.add_argument(
         "-st",
         "--split_type",
-        default=defaults.split_type,
+        default=None,
         type=str,
         choices=sorted(SPLIT_TYPES),
         help="Dataset splitting strategy",
@@ -498,8 +498,25 @@ def argument_parser() -> argparse.Namespace:
     )
 
     args = parser.parse_args()
+    _resolve_split_type(parser, args, defaults)
     _validate_parsed_args(parser, args)
     return args
+
+
+def _resolve_split_type(parser: ArgumentParser, args: argparse.Namespace,
+                        defaults: DefaultConfig) -> None:
+    """Decide the split type, telling an explicit choice apart from the default."""
+    explicit = args.split_type is not None
+    if not explicit:
+        args.split_type = (
+            "cross_domain" if args.evaluation_source else defaults.split_type
+        )
+        return
+    if args.evaluation_source and args.split_type != "cross_domain":
+        parser.error(
+            f"--evaluation_source {args.evaluation_source} asks for a cross-domain run, but "
+            f"--split_type {args.split_type} is an in-domain split. Drop one of the two."
+        )
 
 
 def _resolve_training_mode_defaults(args: argparse.Namespace, defaults: DefaultConfig) -> None:
